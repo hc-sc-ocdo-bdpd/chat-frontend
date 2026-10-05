@@ -41,6 +41,7 @@ class GenerationJob:
         self.assistant_text = saved.get("assistant_text", "")
         self.reasoning_summary = saved.get("reasoning_summary", "")
         self.activities = list(saved.get("activities", []))
+        self.generated_files = list(saved.get("generated_files", []))
         self._sequence = int(saved.get("last_sequence", 0))
         self._events = deque(maxlen=2048)
         self._on_checkpoint = on_checkpoint
@@ -69,6 +70,7 @@ class GenerationJob:
                         "assistant_text": self.assistant_text,
                         "reasoning_summary": self.reasoning_summary,
                         "activities": list(self.activities),
+                        "generated_files": [dict(item) for item in self.generated_files],
                     }
                 )
             return result
@@ -94,6 +96,19 @@ class GenerationJob:
                     self.activities.append(label)
                 if label:
                     self.status_label = label
+            elif event_type == "file_available":
+                generated = event.get("file") or {}
+                if isinstance(generated, dict) and generated.get("url"):
+                    key = generated.get("id") or generated.get("url")
+                    replaced = False
+                    for index, current in enumerate(self.generated_files):
+                        current_key = current.get("id") or current.get("url")
+                        if current_key == key:
+                            self.generated_files[index] = {**current, **generated}
+                            replaced = True
+                            break
+                    if not replaced:
+                        self.generated_files.append(dict(generated))
             elif event_type == "output_snapshot":
                 self.assistant_text = str(event.get("text") or "")
             elif event_type == "output_delta":

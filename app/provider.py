@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import os
-import posixpath
 import re
 import tempfile
 import zipfile
@@ -17,6 +17,7 @@ import httpx
 from .config import EndpointConfig, ModelConfig
 from .file_bundles import MAX_CONTAINER_FILES
 from .response_stream import ResumableResponseStream
+from .upload_session import UploadSession, REASSEMBLE_SOURCE
 
 # Azure's Responses API has two different file paths:
 #
@@ -129,9 +130,9 @@ SHARDED_FILE_PREFIX = "chat-shards-v1:"
 SHARD_MANIFEST_NAME = "README_REASSEMBLE_FIRST.txt"
 
 
-def _encode_sharded_file(*, original_name: str, file_ids: list[str], shard_names: list[str]) -> str:
+def _encode_sharded_file(*, original_name: str, file_ids: list[str], shard_names: list[str], **metadata) -> str:
     payload = json.dumps(
-        {"original_name": original_name, "file_ids": file_ids, "shard_names": shard_names},
+        {"original_name": original_name, "file_ids": file_ids, "shard_names": shard_names, **metadata},
         separators=(",", ":"),
         ensure_ascii=True,
     ).encode("utf-8")
@@ -148,6 +149,8 @@ def _decode_sharded_file(value: str) -> dict[str, Any] | None:
         payload = json.loads(base64.urlsafe_b64decode(token.encode("ascii")).decode("utf-8"))
     except Exception:
         return None
+    if not isinstance(payload, dict):
+        return None
     ids = payload.get("file_ids")
     names = payload.get("shard_names")
     original = payload.get("original_name")
@@ -157,65 +160,87 @@ def _decode_sharded_file(value: str) -> dict[str, Any] | None:
         return None
     if not isinstance(original, str) or not original:
         return None
-    return {"original_name": original, "file_ids": ids, "shard_names": names}
-
-
-def _shard_manifest(original_name: str, shard_names: list[str]) -> str:
-    ordered = "\n".join(f"  {i+1}. {name}" for i, name in enumerate(shard_names))
-    return (
-        "CHAT FRONTEND TRANSPORT SHARDS\n\n"
-        f"The original attachment {original_name!r} was too large for one reliable Azure Files upload. "
-        "It was split byte-for-byte across the ZIP transport shards listed below.\n\n"
-        f"{ordered}\n\n"
-        "Before using the original attachment, reconstruct it in Code Interpreter by opening each shard ZIP "
-        "in the order above, reading the single file whose name starts with 'payload-', concatenating those "
-        "bytes, and writing them to a new file with the original filename. Do not treat the payload chunks "
-        "as the contents of the original ZIP. After reconstruction, open/use the reconstructed original normally.\n"
-    )
+    return {**payload, "original_name": original, "file_ids": ids, "shard_names": names}
 
 
 def _standard_file_upload(client: Any, file_value: Any, filename: str) -> Any:
     return client.files.create(file=(filename, file_value), purpose="assistants")
 
 
-def _upload_file_as_shards(client: Any, file_path: Path, original_name: str) -> str:
-    safe_name = Path(original_name).name or file_path.name or "attachment.bin"
+def _upload_file_as_shards(client, file_path, original_name, *, session=None, endpoint=None):
+    session = session or UploadSession()
+    safe_name = original_name.replace("\\", "/").rsplit("/", 1)[-1] or "attachment.bin"
+    if safe_name in {".", ".."}:
+        raise ValueError("Invalid attachment filename")
     size = file_path.stat().st_size
-    count = max(1, (size + LARGE_FILE_SHARD_BYTES - 1) // LARGE_FILE_SHARD_BYTES)
-    shard_names = [
-        safe_name if index == 0 else f"{safe_name}.part{index + 1:03d}.zip"
-        for index in range(count)
-    ]
-    manifest = _shard_manifest(safe_name, shard_names)
-    uploaded_ids: list[str] = []
-    try:
+    digest = hashlib.sha256()
+    with file_path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            session.check()
+            digest.update(block)
+    checksum = digest.hexdigest()
+    signature = hashlib.sha256(
+        f"transport-v2\0{checksum}\0{safe_name}\0{LARGE_FILE_SHARD_BYTES}".encode()
+    ).hexdigest()[:24]
+    scope = f"{getattr(endpoint, 'id', '')}\0{getattr(endpoint, 'base_url', '')}"
+    cache_key = hashlib.sha256(f"{scope}\0{signature}".encode()).hexdigest()
+    with session.lock(cache_key):
+        checkpoint = session.read(cache_key)
+        count = (size + LARGE_FILE_SHARD_BYTES - 1) // LARGE_FILE_SHARD_BYTES
+        if count > MAX_CONTAINER_FILES:
+            raise ValueError("This attachment exceeds the 50-file transport limit. Its local copy is intact.")
+        names = [f"transport-{signature}-{i + 1:03d}.zip" for i in range(count)]
+        uploaded_ids = []
+        verify = hashlib.sha256()
         with file_path.open("rb") as source:
-            for index, shard_name in enumerate(shard_names):
+            for index, shard_name in enumerate(names):
+                session.check()
                 chunk = source.read(LARGE_FILE_SHARD_BYTES)
-                if not chunk:
-                    raise RuntimeError(f"Unexpected end of file while sharding {safe_name}")
-                with tempfile.SpooledTemporaryFile(max_size=LARGE_FILE_SHARD_BYTES + 1024 * 1024) as archive:
-                    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as bundle:
-                        bundle.writestr(SHARD_MANIFEST_NAME, manifest)
-                        bundle.writestr(f"payload-{index + 1:03d}-of-{count:03d}.bin", chunk)
-                    archive.seek(0)
-                    uploaded = _standard_file_upload(client, archive, shard_name)
-                file_id = _value(uploaded, "id")
+                verify.update(chunk)
+                part_key = str(index)
+                file_id = checkpoint.get("parts", {}).get(part_key)
+                if file_id:
+                    # An expired or deleted upload can be rebuilt from local bytes.
+                    retrieve = getattr(client.files, "retrieve", None)
+                    if callable(retrieve):
+                        try:
+                            retrieve(file_id)
+                        except Exception as error:
+                            if getattr(error, "status_code", None) == 404:
+                                file_id = None
+                            else:
+                                raise
                 if not file_id:
-                    raise RuntimeError(f"Azure returned no file ID for shard {shard_name}")
+                    manifest = {"transfer_id": signature, "original_name": safe_name,
+                                "sha256": checksum, "size_bytes": size,
+                                "part_count": count, "part_index": index}
+                    with tempfile.SpooledTemporaryFile(max_size=LARGE_FILE_SHARD_BYTES + 1024 * 1024) as archive:
+                        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as bundle:
+                            bundle.writestr("transport.json", json.dumps(manifest))
+                            bundle.writestr("reassemble.py", REASSEMBLE_SOURCE)
+                            bundle.writestr(SHARD_MANIFEST_NAME,
+                                "Read transport.json. Load reassemble.py with Python and call "
+                                "reassemble(transfer_id) to reconstruct and verify the original file. "
+                                "All transport parts must be present in /mnt/data.")
+                            bundle.writestr("payload.bin", chunk)
+                        part_size = archive.tell()
+                        uploaded = session.send(
+                            lambda: _standard_file_upload(client, archive, shard_name), archive,
+                            part=index + 1, parts=count, size_bytes=part_size)
+                    file_id = _value(uploaded, "id")
+                    if not file_id:
+                        raise RuntimeError("Azure returned no file ID for an uploaded part")
+                    checkpoint.setdefault("parts", {})[part_key] = str(file_id)
+                    session.write(cache_key, checkpoint)
+                else:
+                    session.on_progress({"operation": "file_upload", "status": "cached",
+                                         "part": index + 1, "parts": count, "part_bytes": len(chunk)})
                 uploaded_ids.append(str(file_id))
-            if source.read(1):
-                raise RuntimeError(f"File changed while sharding {safe_name}")
-    except Exception:
-        for file_id in uploaded_ids:
-            try:
-                client.files.delete(file_id)
-            except Exception:
-                logging.getLogger(__name__).warning(
-                    "Could not delete partial shard upload %s", file_id, exc_info=True
-                )
-        raise
-    return _encode_sharded_file(original_name=safe_name, file_ids=uploaded_ids, shard_names=shard_names)
+            if source.read(1) or verify.hexdigest() != checksum:
+                raise ValueError("The attachment changed during upload. Its local copy is intact.")
+        return _encode_sharded_file(original_name=safe_name, file_ids=uploaded_ids,
+                                   shard_names=names, transfer_id=signature,
+                                   sha256=checksum, size_bytes=size)
 
 
 def supports_context_stuffing(filename: str) -> bool:
@@ -230,7 +255,7 @@ def make_client(endpoint: EndpointConfig) -> Any:
         api_key=endpoint.api_key,
         base_url=endpoint.base_url,
         timeout=httpx.Timeout(900.0, connect=30.0),
-        max_retries=2,
+        max_retries=0,
     )
 
 
@@ -243,7 +268,7 @@ def _without_retries(client: Any) -> Any:
     """
     with_options = getattr(client, "with_options", None)
     if callable(with_options):
-        return with_options(max_retries=0)
+        return with_options(max_retries=0, timeout=httpx.Timeout(120.0, connect=15.0))
     return client
 
 
@@ -255,7 +280,10 @@ def upload_file(
     endpoint: EndpointConfig,
     file_path: Path,
     original_name: str,
+    *, cache_dir=None, on_progress=None, cancel_event=None,
 ) -> str:
+    session = UploadSession(cache_dir, on_progress, cancel_event)
+    session.check()
     client = make_client(endpoint)
     upload_client = _without_retries(client)
     try:
@@ -265,12 +293,16 @@ def upload_file(
             file_path.stat().st_size >= LARGE_FILE_SHARD_THRESHOLD_BYTES
             and not supports_context_stuffing(original_name)
         ):
-            return _upload_file_as_shards(upload_client, file_path, original_name)
+            return _upload_file_as_shards(upload_client, file_path, original_name, session=session, endpoint=endpoint)
 
         try:
             with file_path.open("rb") as handle:
-                uploaded = _standard_file_upload(upload_client, handle, original_name)
+                uploaded = session.send(lambda: _standard_file_upload(upload_client, handle, original_name),
+                                        handle, size_bytes=file_path.stat().st_size)
         except Exception as exc:
+            if (not _is_invalid_extension_error(exc) and session.transient(exc)
+                    and file_path.stat().st_size >= LARGE_FILE_SHARD_THRESHOLD_BYTES):
+                return _upload_file_as_shards(upload_client, file_path, original_name, session=session, endpoint=endpoint)
             if not _is_invalid_extension_error(exc):
                 raise
             uploaded = _upload_file_as_archive(
@@ -391,6 +423,8 @@ def build_response_arguments(
     web_blocked_domains: list[str],
     previous_response_id: str | None,
     stream: bool = False,
+    container_id: str | None = None,
+    code_interpreter_memory_limit: str = "4g",
 ) -> dict[str, Any]:
     expanded_provider_file_ids: list[str] = []
     sharded_files: list[dict[str, Any]] = []
@@ -409,6 +443,9 @@ def build_response_arguments(
             + names
             + ". In Code Interpreter, inspect README_REASSEMBLE_FIRST.txt inside the corresponding shard ZIPs "
               "and reconstruct each original file before using it. The shard payloads are byte slices of the original file."
+              " For parts with transport.json, read its transfer_id and load the included reassemble.py "
+              "with exec(archive.read('reassemble.py'), namespace), then call namespace['reassemble'](transfer_id). "
+              "This verifies the size and SHA-256 of the original. Keep all parts together in /mnt/data."
         )
         instructions = (instructions.strip() + "\n\n" + transport_note).strip()
 
@@ -436,15 +473,23 @@ def build_response_arguments(
         provider_file_ids = list(dict.fromkeys(expanded_provider_file_ids))
         if len(provider_file_ids) > MAX_CONTAINER_FILES:
             raise ValueError("Code Interpreter accepts at most 50 file IDs. Bundle the files before submitting.")
-        container: dict[str, Any] = {"type": "auto"}
-        if provider_file_ids:
-            container["file_ids"] = provider_file_ids
+        if code_interpreter_memory_limit not in {"1g", "4g", "16g", "64g"}:
+            raise ValueError("Unsupported Code Interpreter memory limit")
+        container: str | dict[str, Any]
+        if container_id:
+            container = container_id
+        else:
+            container = {"type": "auto"}
+            container["memory_limit"] = code_interpreter_memory_limit
+            if provider_file_ids:
+                container["file_ids"] = provider_file_ids
         tools.append(
             {
                 "type": "code_interpreter",
                 "container": container,
             }
         )
+        arguments.setdefault("include", []).append("code_interpreter_call.outputs")
 
     if use_web_search:
         tools.append(
@@ -454,10 +499,10 @@ def build_response_arguments(
                 blocked_domains=web_blocked_domains,
             )
         )
-        arguments["include"] = [
+        arguments.setdefault("include", []).extend([
             "web_search_call.action.sources",
             "web_search_call.results",
-        ]
+        ])
 
     if tools:
         arguments["tools"] = tools
@@ -465,8 +510,8 @@ def build_response_arguments(
 
     if stream:
         arguments["stream"] = True
-        # Background streaming gives Azure a durable response ID that can be
-        # resumed if the HTTP connection drops mid-generation.
+        # Background mode supplies a saved response ID for reconnection.
+        # ResumableResponseStream chooses polling or streaming for delivery.
         arguments["background"] = True
 
     return arguments
@@ -488,6 +533,8 @@ def create_response(
     web_allowed_domains: list[str],
     web_blocked_domains: list[str],
     previous_response_id: str | None,
+    container_id: str | None = None,
+    code_interpreter_memory_limit: str = "4g",
 ) -> Any:
     client = make_client(endpoint)
     arguments = build_response_arguments(
@@ -504,6 +551,8 @@ def create_response(
         web_allowed_domains=web_allowed_domains,
         web_blocked_domains=web_blocked_domains,
         previous_response_id=previous_response_id,
+        container_id=container_id,
+        code_interpreter_memory_limit=code_interpreter_memory_limit,
     )
     try:
         return client.with_options(max_retries=0).responses.create(**arguments)
@@ -530,6 +579,8 @@ def stream_response(
     web_blocked_domains: list[str],
     previous_response_id: str | None,
     on_diagnostics: Any = None,
+    container_id: str | None = None,
+    code_interpreter_memory_limit: str = "4g",
 ) -> Any:
     client = make_client(endpoint)
     arguments = build_response_arguments(
@@ -547,126 +598,45 @@ def stream_response(
         web_blocked_domains=web_blocked_domains,
         previous_response_id=previous_response_id,
         stream=True,
+        container_id=container_id,
+        code_interpreter_memory_limit=code_interpreter_memory_limit,
     )
-    return ResumableResponseStream(client, arguments, on_diagnostics)
-
-def _container_path(value: str) -> str:
-    path = unquote(re.sub(r"^sandbox:", "", value.strip(), flags=re.I))
-    path = posixpath.normpath(path)
-    if not path.startswith("/mnt/data/") or any(ord(c) < 32 for c in path):
-        return ""
-    return path
-
+    expanded_seed_file_ids: list[str] = []
+    for token in provider_file_ids:
+        shard = _decode_sharded_file(token)
+        if shard is None:
+            expanded_seed_file_ids.append(token)
+        else:
+            expanded_seed_file_ids.extend(shard["file_ids"])
+    return ResumableResponseStream(
+        client, arguments, on_diagnostics,
+        seed_file_ids=list(dict.fromkeys(expanded_seed_file_ids)),
+        code_interpreter_memory_limit=code_interpreter_memory_limit,
+    )
 
 def extract_generated_files(
     response: Any, *, endpoint: EndpointConfig | None = None
-) -> list[dict[str, str]]:
+) -> list[dict[str, Any]]:
     """Resolve citations and uncited sandbox links to actual container files."""
-    raw = response.model_dump()
-    found: list[dict[str, str]] = []
-    seen: set[tuple[str, str]] = set()
-    containers: list[str] = []
-    linked_paths: set[str] = set()
+    from .artifacts import references, list_sources
 
-    def visit(value: Any) -> None:
-        if isinstance(value, dict):
-            item_type = value.get("type")
-            file_id = value.get("file_id")
-            container_id = value.get("container_id")
-            if (
-                item_type in {"code_interpreter_call", "container_file_citation"}
-                and isinstance(container_id, str)
-                and container_id not in containers
-            ):
-                containers.append(container_id)
-            if item_type == "output_text" and isinstance(value.get("text"), str):
-                for match in re.finditer(
-                    r"\[[^\]\n]+\]\\?\((sandbox:/+[^)\n]+?)\\?\)",
-                    value["text"], re.I,
-                ):
-                    path = _container_path(match[1])
-                    if path:
-                        linked_paths.add(path)
-            if (
-                item_type == "container_file_citation"
-                and isinstance(file_id, str)
-                and isinstance(container_id, str)
-            ):
-                key = (container_id, file_id)
-                if key not in seen:
-                    seen.add(key)
-                    found.append(
-                        {
-                            "container_id": container_id,
-                            "file_id": file_id,
-                            "filename": str(
-                                value.get("filename")
-                                or value.get("name")
-                                or file_id
-                            ),
-                        }
-                    )
-            for child in value.values():
-                visit(child)
-        elif isinstance(value, list):
-            for child in value:
-                visit(child)
-
-    visit(raw)
-
-    # Most responses have proper citations. Only list files for missing links.
-    # A basename citation is usable when just one linked path has that name.
-    covered: set[str] = set()
-    for source in found:
-        path = _container_path(source["filename"])
-        candidates = {p for p in linked_paths if posixpath.basename(p) == source["filename"]}
-        if path:
-            source["sandbox_path"] = path
-            covered.add(path)
-        elif len(candidates) == 1:
-            source["sandbox_path"] = next(iter(candidates))
-            covered.update(candidates)
-    missing = linked_paths - covered
-    if endpoint is None or not missing or not containers:
-        return found
-
-    matches: dict[str, dict[tuple[str, str], dict[str, str]]] = {}
-    with make_client(endpoint).with_options(timeout=30.0, max_retries=0) as client:
-        for container_id in containers:
-            try:
-                # SDK iteration follows pagination, including files after page 1.
-                for file in client.containers.files.list(container_id, limit=100):
-                    path = _container_path(file.path)
-                    if path in missing:
-                        key = (container_id, file.id)
-                        matches.setdefault(path, {})[key] = {
-                            "container_id": container_id,
-                            "file_id": file.id,
-                            "filename": posixpath.basename(path),
-                            "sandbox_path": path,
-                        }
-            except Exception:
-                # An expired container must not prevent retaining cited files.
-                logging.getLogger(__name__).warning(
-                    "Could not list generated files in container %s", container_id,
-                    exc_info=True,
-                )
-    for path in sorted(missing):
-        candidates = matches.get(path, {})
-        if len(candidates) != 1:
-            logging.getLogger(__name__).warning(
-                "Sandbox file could not be resolved uniquely: %s", path
-            )
-            continue
-        key, source = next(iter(candidates.items()))
-        if key not in seen:
-            seen.add(key)
-            found.append(source)
-        else:
-            for cited in found:
-                if (cited["container_id"], cited["file_id"]) == key:
-                    cited["sandbox_path"] = path
-    return found
+    containers, citations, paths = references(response)
+    found = {(source['container_id'], source['file_id']):
+             {key: value for key, value in source.items() if value is not None}
+             for source in citations}
+    missing = paths - {source.get('sandbox_path') for source in found.values()}
+    if endpoint is not None and missing and containers:
+        errors = []
+        with make_client(endpoint).with_options(timeout=30.0, max_retries=0) as client:
+            sources = list_sources(client, containers, missing, errors=errors)
+        for path in sorted(missing):
+            candidates = {(s['container_id'], s['file_id']): s for s in sources if s['sandbox_path'] == path}
+            if len(candidates) == 1:
+                key, source = next(iter(candidates.items()))
+                found[key] = source
+        for error in errors:
+            logging.getLogger(__name__).warning('Could not list generated files: %s', type(error).__name__)
+    return list(found.values())
 
 
 def extract_web_research(response: Any) -> dict[str, Any]:
@@ -818,8 +788,44 @@ def download_generated_file(
     container_id: str,
     file_id: str,
 ) -> httpx.Response:
-    with make_client(endpoint).with_options(timeout=60.0, max_retries=0) as client:
-        upstream = client.containers.files.content.retrieve(file_id=file_id, container_id=container_id)
-        headers = getattr(upstream, "headers", {}) or {}
-        return httpx.Response(200, content=upstream.read(), headers={
-            "content-type": headers.get("content-type", "application/octet-stream")})
+    from . import file_reads
+    with make_client(endpoint).with_options(timeout=file_reads.timeout(60.0), max_retries=0) as client:
+        with _file_content_stream(client, container_id, file_id) as upstream:
+            content = bytearray()
+            for block in upstream.iter_bytes():
+                file_reads.check()
+                content.extend(block)
+            return httpx.Response(200, content=bytes(content), headers={
+                "content-type": upstream.headers.get("content-type", "application/octet-stream")})
+
+
+def _file_content_stream(client, container_id, file_id):
+    if container_id:
+        return client.containers.files.content.with_streaming_response.retrieve(
+            file_id=file_id, container_id=container_id)
+    return client.files.with_streaming_response.content(file_id)
+
+
+def _download_generated_to_path(endpoint, container_id, file_id, destination, *, cancelled=None, on_bytes=None):
+    from . import file_reads
+    digest = hashlib.sha256()
+    size = 0
+    with make_client(endpoint).with_options(timeout=file_reads.timeout(60.0), max_retries=0) as client:
+        with _file_content_stream(client, container_id, file_id) as upstream, destination.open('wb') as output:
+            for block in upstream.iter_bytes():
+                file_reads.check()
+                if cancelled and cancelled():
+                    raise InterruptedError('File saving interrupted')
+                output.write(block)
+                digest.update(block)
+                size += len(block)
+                if on_bytes:
+                    on_bytes(size)
+            output.flush()
+            os.fsync(output.fileno())
+            return {'sha256': digest.hexdigest(), 'size_bytes': size,
+                    'content_type': upstream.headers.get('content-type', 'application/octet-stream')}
+
+
+# Retention uses the streaming sink. In-memory callers keep the simple API.
+download_generated_file.to_path = _download_generated_to_path

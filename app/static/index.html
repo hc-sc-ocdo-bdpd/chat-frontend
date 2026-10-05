@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Chat</title>
-  <link rel="stylesheet" href="/static/styles.css?v=f49c41eb953f">
+  <link rel="stylesheet" href="/static/styles.css?v=d6dc501a6df3">
 </head>
 <body>
   <div id="app">
@@ -79,6 +79,25 @@
           <span>Max output tokens</span>
           <input id="max-output-tokens" type="number" min="256" max="128000" step="256">
         </label>
+        <label class="token-row">
+          <span>Code sandbox memory</span>
+          <select id="code-memory-limit">
+            <option value="1g">1 GB</option>
+            <option value="4g" selected>4 GB</option>
+            <option value="16g">16 GB</option>
+            <option value="64g">64 GB</option>
+          </select>
+        </label>
+        <label class="token-row">
+          <span>Fresh sandbox for next message</span>
+          <input id="fresh-code-interpreter" type="checkbox">
+        </label>
+        <p class="web-privacy-note">
+          A continuation reuses the live sandbox so unsaved work remains available.
+          Use a fresh sandbox after a runtime crash or to change memory. Original
+          attachments and outputs already saved by the app are reattached automatically.
+          Larger sandboxes can cost more and depend on endpoint availability.
+        </p>
       </section>
 
       <section id="messages" class="messages">
@@ -182,7 +201,7 @@
     };
   </script>
   <script defer src="https://cdn.jsdelivr.net/npm/mathjax@4/tex-svg.js"></script>
-  <script defer src="/static/app.js?v=e2680721382a"></script>
+  <script defer src="/static/app.js?v=59e8f362bd07"></script>
   <script defer src="/static/reliability.js?v=19b659d01e70"></script>
 </body>
 </html>

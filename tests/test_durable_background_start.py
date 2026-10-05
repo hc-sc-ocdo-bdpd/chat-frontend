@@ -50,7 +50,10 @@ class Stream:
         return self
 
     def __next__(self):
-        return next(self.events)
+        item = next(self.events)
+        if isinstance(item, Exception):
+            raise item
+        return item
 
     def close(self):
         self.closed = True
@@ -98,10 +101,13 @@ def make_stream(monkeypatch, client, arguments):
 
 
 def test_max_reasoning_gets_response_id_before_long_wait(monkeypatch):
-    completed = event("response.completed", 1, response=response("completed", "Finished"))
     client = Client(
-        [response("queued", "")],
-        [Stream([completed])],
+        [Stream([
+            event("response.created", 0, response=response("queued", "")),
+            event("response.output_text.delta", 1, delta="Live "),
+            event("response.output_text.delta", 2, delta="output"),
+            event("response.completed", 3, response=response("completed", "Live output")),
+        ])],
     )
     stream = make_stream(monkeypatch, client, {
         "model": "test-model",
@@ -113,23 +119,30 @@ def test_max_reasoning_gets_response_id_before_long_wait(monkeypatch):
         "stream": True,
     })
 
-    events = list(stream)
+    created = next(stream)
+    assert created.type == "response.created"
+    assert stream.diagnostics()["response_id"] == "resp-1"
+    events = [created, *list(stream)]
 
     assert len(client.creates) == 1
     assert client.creates[0]["background"] is True
     assert client.creates[0]["store"] is True
-    assert "stream" not in client.creates[0]
-    assert client.gets == [
-        {"response_id": "resp-1", "stream": True},
-    ]
+    assert client.creates[0]["stream"] is True
+    assert client.gets == []
+    assert "".join(item.delta for item in events if hasattr(item, "delta")) == "Live output"
     assert events[-1].type == "response.completed"
     assert stream.diagnostics()["response_id"] == "resp-1"
     assert stream.diagnostics()["start_mode"] == "durable_background_streaming"
+    assert stream.diagnostics()["mode"] == "background streaming"
+    assert stream.diagnostics()["live_stream_attaches"] == 1
 
 
 def test_large_output_budget_uses_durable_start_even_without_max_reasoning(monkeypatch):
-    completed = event("response.completed", 1, response=response("completed", "Done"))
-    client = Client([response("queued", "")], [Stream([completed])])
+    client = Client([Stream([
+        event("response.created", 0, response=response("queued", "")),
+        event("response.output_text.delta", 1, delta="Done"),
+        event("response.completed", 2, response=response("completed", "Done")),
+    ])])
     stream = make_stream(monkeypatch, client, {
         "model": "test-model",
         "input": "Test",
@@ -141,7 +154,61 @@ def test_large_output_budget_uses_durable_start_even_without_max_reasoning(monke
     })
 
     assert list(stream)[-1].type == "response.completed"
-    assert "stream" not in client.creates[0]
+    assert client.creates[0]["stream"] is True
+    assert client.gets == []
+
+
+def test_interrupted_background_stream_resumes_same_response(monkeypatch):
+    client = Client(
+        [Stream([
+            event("response.created", 0, response=response("in_progress", "")),
+            event("response.output_text.delta", 1, delta="Started "),
+            RuntimeError("stream connection dropped"),
+        ])],
+        [
+            response("in_progress", ""),
+            Stream([
+                event("response.output_text.delta", 2, delta="and resumed"),
+                event("response.completed", 3, response=response("completed", "Started and resumed")),
+            ]),
+        ],
+    )
+    stream = make_stream(monkeypatch, client, {
+        "model": "test-model", "input": "Test",
+        "reasoning": {"summary": "auto", "effort": "max"},
+        "max_output_tokens": 128000, "background": True, "store": True, "stream": True,
+    })
+
+    events = list(stream)
+
+    assert "".join(item.delta for item in events if hasattr(item, "delta")) == "Started and resumed"
+    assert stream.diagnostics()["mode"] == "background streaming"
+    assert stream.diagnostics()["live_stream_attaches"] == 2
+    assert len(client.creates) == 1
+    assert client.gets == [
+        {"response_id": "resp-1"},
+        {"response_id": "resp-1", "stream": True, "starting_after": 1},
+    ]
+
+
+def test_failed_resume_falls_back_to_polling_same_response(monkeypatch):
+    client = Client(
+        [Stream([
+            event("response.created", 0, response=response("in_progress", "")),
+            RuntimeError("initial stream connection dropped"),
+        ])],
+        [response("in_progress", ""), RuntimeError("resume stream unavailable"),
+         response("completed", "Done")],
+    )
+    stream = make_stream(monkeypatch, client, {
+        "model": "test-model", "input": "Test",
+        "reasoning": {"summary": "auto", "effort": "max"},
+        "max_output_tokens": 128000, "background": True, "store": True, "stream": True,
+    })
+
+    assert list(stream)[-1].type == "response.completed"
+    assert stream.diagnostics()["mode"] == "polling"
+    assert len(client.creates) == 1
 
 
 def test_normal_request_keeps_streaming_start(monkeypatch):
@@ -183,29 +250,3 @@ def test_durable_create_failure_is_not_reposted(monkeypatch):
     assert len(client.creates) == 1
     assert client.gets == []
     assert stream.diagnostics()["create_retries"] == 0
-
-
-def test_durable_stream_attach_failure_falls_back_to_polling_same_response(monkeypatch):
-    attach_failure = RuntimeError("stream attach failed")
-    attach_failure.status_code = 500
-    client = Client(
-        [response("queued", "")],
-        [attach_failure, response("completed", "Done")],
-    )
-    stream = make_stream(monkeypatch, client, {
-        "model": "test-model",
-        "input": "Test",
-        "reasoning": {"summary": "auto", "effort": "max"},
-        "max_output_tokens": 128000,
-        "background": True,
-        "store": True,
-        "stream": True,
-    })
-
-    assert list(stream)[-1].type == "response.completed"
-    assert len(client.creates) == 1
-    assert client.gets == [
-        {"response_id": "resp-1", "stream": True},
-        {"response_id": "resp-1"},
-    ]
-    assert stream.diagnostics()["start_mode"] == "durable_background_polling_fallback"

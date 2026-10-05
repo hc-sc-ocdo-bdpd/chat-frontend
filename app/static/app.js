@@ -35,6 +35,8 @@ const el = {
   webAllowedDomains: document.getElementById("web-allowed-domains"),
   webBlockedDomains: document.getElementById("web-blocked-domains"),
   maxOutputTokens: document.getElementById("max-output-tokens"),
+  codeMemoryLimit: document.getElementById("code-memory-limit"),
+  freshCodeInterpreter: document.getElementById("fresh-code-interpreter"),
   settingsToggle: document.getElementById("settings-toggle"),
   settingsPanel: document.getElementById("settings-panel"),
   projectContext: document.getElementById("project-context"),
@@ -155,6 +157,23 @@ function projectById(projectId) {
 
 const ACTIVE_GENERATION_STATUSES = new Set(["queued", "running", "cancelling"]);
 
+function mergeGeneratedFiles(existing = [], incoming = []) {
+  const merged = [];
+  const index = new Map();
+  [...existing, ...incoming].forEach((file) => {
+    if (!file || typeof file !== "object") return;
+    const key = file.id || file.url || file.sandbox_path || file.filename;
+    if (!key) return;
+    if (index.has(key)) {
+      Object.assign(merged[index.get(key)], file);
+    } else {
+      index.set(key, merged.length);
+      merged.push({ ...file });
+    }
+  });
+  return merged;
+}
+
 function registerGeneration(snapshot) {
   const existing = state.generations.get(snapshot.id);
   if (existing && Number(snapshot.last_sequence || 0) < Number(existing.lastSequence || 0)) return existing;
@@ -165,6 +184,7 @@ function registerGeneration(snapshot) {
   const snapshotReasoning = snapshot.reasoning_summary;
   const existingReasoning = generation.reasoningText || "";
   const previousActivities = Array.from(generation.activities || []);
+  const previousGeneratedFiles = Array.from(generation.generatedFiles || []);
   const previousSequence = Number(generation.lastSequence || 0);
   const previousView = generation.view || null;
   const wasFinalized = generation.finalized || false;
@@ -186,6 +206,10 @@ function registerGeneration(snapshot) {
     ...previousActivities,
     ...(snapshot.activities || []),
   ]);
+  generation.generatedFiles = mergeGeneratedFiles(
+    previousGeneratedFiles,
+    snapshot.generated_files || []
+  );
   generation.lastSequence = Math.max(
     Number(snapshot.last_sequence || 0),
     previousSequence
@@ -299,6 +323,9 @@ function refreshModelControls() {
 }
 
 function updateToolControls() {
+  const codeEnabled = el.codeInterpreter.checked && !el.codeInterpreter.disabled;
+  el.codeMemoryLimit.disabled = !codeEnabled;
+  el.freshCodeInterpreter.disabled = !codeEnabled;
   const webEnabled = el.webSearch.checked && !el.webSearch.disabled;
   el.webSearchOptions.classList.toggle("disabled", !webEnabled);
   el.webAllowedDomains.disabled = !webEnabled;
@@ -575,10 +602,48 @@ function normalizedBasename(value) {
   return normalized.split("/").filter(Boolean).pop() || "";
 }
 
-function resolveMarkdownLink(target, generatedFiles) {
-  const trimmed = target.trim();
+function markdownDestination(text, start, escapedOuter = false) {
+  let depth = 1, angle = false, quote = null;
+  for (let index = start; index < text.length; index++) {
+    const char = text[index];
+    if (char === "\n") return null;
+    if (char === "\\") {
+      if (escapedOuter && depth === 1 && text[index + 1] === ")") {
+        return { target: text.slice(start, index), end: index + 2 };
+      }
+      index++;
+      continue;
+    }
+    if (quote) {
+      if (char === quote) quote = null;
+      continue;
+    }
+    if (!angle && (char === '"' || char === "'") && index > start && /\s/.test(text[index - 1])) {
+      quote = char;
+      continue;
+    }
+    if (char === "<" && index === start) angle = true;
+    else if (char === ">") angle = false;
+    else if (!angle && char === "(") depth++;
+    else if (!angle && char === ")" && --depth === 0) {
+      return { target: text.slice(start, index), end: index + 1 };
+    }
+  }
+  return null;
+}
 
-  if (/^sandbox:\/+/i.test(trimmed)) {
+function resolveMarkdownLink(target, generatedFiles) {
+  let trimmed = target.trim();
+  if (trimmed.startsWith("<")) {
+    const end = trimmed.indexOf(">");
+    if (end < 0) return null;
+    trimmed = trimmed.slice(1, end);
+  } else {
+    trimmed = trimmed.replace(/\s+(?:"(?:\\.|[^"\n])*"|'(?:\\.|[^'\n])*')\s*$/, "");
+  }
+  trimmed = trimmed.replace(/\\([()[\] ])/g, "$1");
+
+  if (/^(sandbox:\/+|\/mnt\/data\/)/i.test(trimmed)) {
     const targetName = normalizedBasename(trimmed);
     let path = trimmed.replace(/^sandbox:/i, "");
     try { path = decodeURIComponent(path); } catch (_) {}
@@ -588,16 +653,23 @@ function resolveMarkdownLink(target, generatedFiles) {
       else if (part && part !== ".") parts.push(part);
     });
     path = "/" + parts.join("/");
+    if (!path.startsWith("/mnt/data/") || /[\x00-\x1f\\]/.test(path)) return null;
     const exact = generatedFiles.filter((file) => file.sandbox_path === path);
-    const legacy = generatedFiles.filter(
-      (file) => normalizedBasename(file.filename) === targetName
-    );
-    const candidates = exact.length ? exact
-      : legacy.length === 1 && !legacy[0].sandbox_path ? legacy : [];
-    const generated = candidates.length === 1 ? candidates[0] : null;
+    let unique = [...new Map(exact.map(file => [file.id || file.url, file])).values()];
+    // Azure can publish container_file_citation metadata before it exposes the
+    // sandbox path. If the basename uniquely identifies a retained live file,
+    // let the checkpoint link become downloadable immediately rather than
+    // waiting for the final assistant message.
+    if (!unique.length && targetName) {
+      const byName = generatedFiles.filter((file) =>
+        normalizedBasename(file.filename || file.sandbox_path || "") === targetName
+      );
+      unique = [...new Map(byName.map(file => [file.id || file.url, file])).values()];
+    }
+    const generated = unique.length === 1 ? unique[0] : null;
 
     if (!generated) return { href: "#", isDownload: true,
-      filename: targetName, sandboxPath: trimmed };
+      filename: targetName, sandboxPath: path };
 
     return {
       href: generated.url,
@@ -665,12 +737,20 @@ function appendInlineMarkdown(
   if (!text) return;
 
   const tokenPattern =
-    /(\\\([^\n]*?\\\)|\$\$[^\n]*?\$\$|\\\[[^\n]*?\\\]|\$[^$\n]+?\$|`[^`\n]+`|\[([^\]\n]+)\](?:\(|\\\((?=sandbox:))([^)\n]+?)\\?\)|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*)/gi;
+    /(\\\([^\n]*?\\\)|\$\$[^\n]*?\$\$|\\\[[^\n]*?\\\]|\$[^$\n]+?\$|`[^`\n]+`|\[([^\]\n]+)\](?:\(|\\\((?=sandbox:))()|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*)/gi;
 
   let cursor = 0;
   let match;
 
   while ((match = tokenPattern.exec(text)) !== null) {
+    if (match[2] !== undefined) {
+      const destination = markdownDestination(text, tokenPattern.lastIndex, match[0].endsWith("\\("));
+      if (destination) {
+        match[0] = text.slice(match.index, destination.end);
+        match[3] = destination.target;
+        tokenPattern.lastIndex = destination.end;
+      }
+    }
     appendPlainText(container, text.slice(cursor, match.index));
     const token = match[0];
 
@@ -701,7 +781,7 @@ function appendInlineMarkdown(
         link.href = resolved.href;
         if (resolved.sandboxPath) {
           link.dataset.sandboxPath = resolved.sandboxPath;
-          link.title = "Retrieve this file from the chat's saved Azure responses";
+          link.title = "This generated file is still being saved";
         }
 
         if (resolved.isDownload) {
@@ -1146,6 +1226,7 @@ function addStreamingAssistant() {
     answerText: "",
     reasoningText: "",
     activities: new Set(),
+    generatedFiles: [],
     startedAt: performance.now(),
     renderQueued: false,
     statusLabel: "Thinking",
@@ -1169,7 +1250,7 @@ function scheduleStreamingAnswerRender(streaming) {
     if (!streaming.row.isConnected) return;
     clearMathTypeset(streaming.content);
     streaming.content.innerHTML = "";
-    renderCodeAwareContent(streaming.content, streaming.answerText, []);
+    renderCodeAwareContent(streaming.content, streaming.answerText, streaming.generatedFiles || []);
     scrollToBottom();
   });
 }
@@ -1234,6 +1315,8 @@ function attachGenerationView(generation) {
   }
 
   const streaming = addStreamingAssistant();
+  streaming.row.dataset.conversationId = generation.conversationId;
+  streaming.row.dataset.generationId = generation.id;
   const startedAt = Number(generation.started_at || generation.created_at);
   if (Number.isFinite(startedAt)) {
     const elapsedMs = Math.max(0, Date.now() - startedAt * 1000);
@@ -1243,6 +1326,7 @@ function attachGenerationView(generation) {
   streaming.answerText = generation.assistantText || "";
   streaming.reasoningText = generation.reasoningText || "";
   streaming.activities = new Set();
+  streaming.generatedFiles = mergeGeneratedFiles([], generation.generatedFiles || []);
   setStreamingReasoning(streaming, streaming.reasoningText);
   Array.from(generation.activities || []).forEach((label) =>
     addStreamingActivity(streaming, label)
@@ -1262,7 +1346,12 @@ function updateGenerationView(generation) {
   if (!streaming) return;
 
   const answerChanged = streaming.answerText !== (generation.assistantText || "");
+  const filesBefore = JSON.stringify(streaming.generatedFiles || []);
   streaming.answerText = generation.assistantText || "";
+  streaming.generatedFiles = mergeGeneratedFiles(
+    streaming.generatedFiles || [], generation.generatedFiles || []
+  );
+  const filesChanged = filesBefore !== JSON.stringify(streaming.generatedFiles || []);
   setStreamingReasoning(streaming, generation.reasoningText || "");
   Array.from(generation.activities || []).forEach((label) =>
     addStreamingActivity(streaming, label)
@@ -1271,7 +1360,7 @@ function updateGenerationView(generation) {
     streaming,
     generation.status_label || generation.statusLabel || "Thinking"
   );
-  if (answerChanged) scheduleStreamingAnswerRender(streaming);
+  if (answerChanged || filesChanged) scheduleStreamingAnswerRender(streaming);
 }
 
 
@@ -1430,11 +1519,23 @@ function messageElement(message, temporary = false) {
     inner.appendChild(stopped);
   }
 
-  if (message.metadata?.file_errors?.length) {
+  const captureState = message.metadata?.file_capture;
+  if (captureState && ["pending", "saving", "retrying", "unavailable"].includes(captureState.status)) {
+    const progress = document.createElement("p");
+    progress.className = "file-capture-progress file-recovery-status";
+    progress.setAttribute("role", "status");
+    progress.textContent = fileCaptureLabel(captureState);
+    inner.appendChild(progress);
+  }
+  if (message.metadata?.file_errors?.length && !captureState) {
     const warning = document.createElement("p");
-    warning.className = "file-recovery-status";
+    warning.className = "file-recovery-status file-retention-warning";
     warning.textContent = "Some files could not be saved. Click their download links to try recovery.";
     inner.appendChild(warning);
+  }
+  if (message.role === 'assistant' && !temporary && message.id &&
+      (captureState || message.metadata?.file_errors?.length)) {
+    inner.appendChild(fileStatusElement(message, row.dataset.conversationId));
   }
   if (message.metadata?.diagnostics_url) {
     const diagnostics = document.createElement("a");
@@ -1445,17 +1546,45 @@ function messageElement(message, temporary = false) {
     inner.appendChild(diagnostics);
   }
 
-  if (generated.length) {
-    const links = document.createElement("div");
-    links.className = "generated-files";
-    generated.forEach((file) => {
-      const link = document.createElement("a");
-      link.className = "generated-file";
-      link.href = file.url;
-      link.textContent = `⬇ ${file.filename}`;
-      links.appendChild(link);
-    });
-    content.appendChild(links);
+  const pendingWorkspace = message.metadata?.workspace_sources || [];
+  if (generated.length || pendingWorkspace.length) {
+    const workspace = generated.filter(file => ["workspace", "input_copy"].includes(file.kind));
+    const outputs = generated.filter(file => !workspace.includes(file));
+    const fileLinks = (files, needsRetrieval = false) => {
+      const links = document.createElement("div");
+      links.className = "generated-files";
+      files.forEach(file => {
+        const link = document.createElement("a");
+        link.className = "generated-file";
+        link.href = file.url;
+        if (needsRetrieval) link.dataset.sourceUrl = file.url;
+        link.textContent = `⬇ ${file.filename}${file.kind === "input_copy" ? " (input copy)" : ""}`;
+        links.appendChild(link);
+      });
+      return links;
+    };
+    if (outputs.length) content.appendChild(fileLinks(outputs));
+    if (workspace.length || pendingWorkspace.length) {
+      const details = document.createElement("details");
+      details.className = "workspace-files";
+      const summary = document.createElement("summary");
+      summary.textContent = `Workspace files (${workspace.length + pendingWorkspace.length})`;
+      details.appendChild(summary);
+      const description = document.createElement("p");
+      description.textContent = "These can include extracted inputs and unfinished work. Their presence does not mean the task completed.";
+      details.appendChild(description);
+      details.appendChild(fileLinks(workspace));
+      if (pendingWorkspace.length) {
+        const pending = document.createElement("p");
+        pending.className = "file-recovery-status";
+        pending.textContent = fileCaptureActive(captureState)
+          ? "These files are being saved. Their download links will update automatically."
+          : "These files have saved source references but no local copy. Download them while the provider sandbox is available:";
+        details.appendChild(pending);
+        details.appendChild(fileLinks(pendingWorkspace, true));
+      }
+      content.appendChild(details);
+    }
   }
 
   if (message.role === "assistant") {
@@ -1535,28 +1664,78 @@ el.messages.addEventListener("scroll", () => {
   updateJumpLatest();
 }, { passive: true });
 el.messages.addEventListener("click", async (event) => {
-  const link = event.target.closest("a[data-sandbox-path]");
+  const link = event.target.closest("a[data-sandbox-path], a[data-source-url]");
   if (!link) return;
   event.preventDefault();
   if (link.dataset.recovering) return;
   const row = link.closest(".message-row");
   if (!row?.dataset.messageId) {
-    showToast("This file can be retrieved once the response has been saved.");
+    if (!row?.dataset.generationId || !link.dataset.sandboxPath) {
+      showToast("This file is still being prepared.");
+      return;
+    }
+    const status = link.nextElementSibling?.classList.contains("file-recovery-status")
+      ? link.nextElementSibling : document.createElement("span");
+    status.className = "file-recovery-status";
+    status.setAttribute("role", "status");
+    status.textContent = " Checking Azure for this file…";
+    link.after(status);
+    link.dataset.recovering = "true";
+    try {
+      const result = await api(`/api/generations/${row.dataset.generationId}/files/recover`, {
+        method: "POST", body: JSON.stringify({ sandbox_path: link.dataset.sandboxPath }),
+      });
+      link.href = result.url;
+      link.download = result.filename;
+      const generation = state.generations.get(row.dataset.generationId);
+      if (generation) {
+        generation.generatedFiles = mergeGeneratedFiles(generation.generatedFiles || [], [result]);
+        if (generation.view) {
+          generation.view.generatedFiles = mergeGeneratedFiles(generation.view.generatedFiles || [], [result]);
+          scheduleStreamingAnswerRender(generation.view);
+        }
+      }
+      delete link.dataset.sandboxPath;
+      status.textContent = " Saved. Downloading…";
+      link.click();
+    } catch (error) {
+      status.textContent = ` ${error.message}`;
+    } finally {
+      delete link.dataset.recovering;
+    }
     return;
   }
-  const status = document.createElement("span");
+  const status = link.nextElementSibling?.classList.contains("file-recovery-status")
+    ? link.nextElementSibling : document.createElement("span");
   status.className = "file-recovery-status";
   status.setAttribute("role", "status");
   status.textContent = " Retrieving file…";
   link.after(status);
   link.dataset.recovering = "true";
   try {
-    const result = await api(`/api/conversations/${row.dataset.conversationId}/messages/${row.dataset.messageId}/files/recover`, {
+    const result = link.dataset.sourceUrl
+      ? await api(`${link.dataset.sourceUrl}?message_id=${encodeURIComponent(row.dataset.messageId)}`)
+      : await api(`/api/conversations/${row.dataset.conversationId}/messages/${row.dataset.messageId}/files/recover`, {
       method: "POST", body: JSON.stringify({ sandbox_path: link.dataset.sandboxPath }),
     });
     link.href = result.url;
     link.download = result.filename;
+    const message = state.activeConversation?.id === row.dataset.conversationId
+      ? state.activeConversation.messages.find(item => item.id === row.dataset.messageId) : null;
+    if (message) {
+      message.metadata ||= {};
+      const files = message.metadata.generated_files ||= [];
+      const existing = files.find(item => item.id === result.id && result.id);
+      if (existing) Object.assign(existing, result);
+      else files.push(result);
+      if (result.source_reference_id) message.metadata.workspace_sources =
+        (message.metadata.workspace_sources || []).filter(item => item.id !== result.source_reference_id);
+      message.metadata.file_errors = (message.metadata.file_errors || []).filter(
+        error => error.filename !== result.sandbox_path && error.filename !== result.filename);
+      if (!message.metadata.file_errors.length) row.querySelector(".file-retention-warning")?.remove();
+    }
     delete link.dataset.sandboxPath;
+    delete link.dataset.sourceUrl;
     status.textContent = " Saved. Downloading…";
     link.click();
   } catch (error) {
@@ -1666,7 +1845,8 @@ function applyGenerationEvent(generation, event) {
     const saved = event.snapshot;
     Object.assign(generation, saved, { lastSequence: Number(saved.last_sequence || 0),
       assistantText: saved.assistant_text || "", reasoningText: saved.reasoning_summary || "",
-      activities: new Set(saved.activities || []) });
+      activities: new Set(saved.activities || []),
+      generatedFiles: mergeGeneratedFiles(generation.generatedFiles || [], saved.generated_files || []) });
     updateGenerationView(generation);
     return;
   }
@@ -1708,6 +1888,12 @@ function applyGenerationEvent(generation, event) {
     case "activity":
       if (event.label) generation.activities.add(event.label);
       generation.status_label = event.label || generation.status_label;
+      break;
+
+    case "file_available":
+      generation.generatedFiles = mergeGeneratedFiles(
+        generation.generatedFiles || [], event.file ? [event.file] : []
+      );
       break;
 
     case "output_snapshot":
@@ -1910,24 +2096,43 @@ async function selectProjectFilter(filter) {
 }
 
 async function createConversation() {
+  if (conversationCreationPromise) return conversationCreationPromise;
+  const request = ++openConversationRequest;
+  if (state.activeConversationId) {
+    conversationScroll.set(state.activeConversationId, { top: el.messages.scrollTop, follow: followLatest });
+  }
+  state.activeConversationId = null;
+  state.activeConversation = null;
+  setPendingAttachments([]);
+  renderMessages([]);
+  updateComposerState();
   const projectId =
     state.activeProjectFilter !== "all" &&
     state.activeProjectFilter !== "general"
       ? state.activeProjectFilter
       : null;
 
-  const conversation = await api("/api/conversations", {
-    method: "POST",
-    body: JSON.stringify({
-      model_id: el.model.value || state.catalog.default_model,
-      project_id: projectId,
-    }),
-  });
+  conversationCreationPromise = (async () => {
+    const conversation = await api("/api/conversations", {
+      method: "POST",
+      body: JSON.stringify({
+        model_id: el.model.value || state.catalog?.default_model,
+        project_id: projectId,
+      }),
+    });
 
-  await loadWorkspace();
-  await openConversation(conversation.id);
-  el.messageInput.focus();
-  return conversation.id;
+    await loadWorkspace();
+    if (request === openConversationRequest) {
+      await openConversation(conversation.id);
+      el.messageInput.focus();
+    }
+    return conversation.id;
+  })();
+  try {
+    return await conversationCreationPromise;
+  } finally {
+    conversationCreationPromise = null;
+  }
 }
 
 async function openConversation(
@@ -1996,14 +2201,9 @@ let conversationCreationPromise = null;
 
 async function ensureConversation() {
   // Multiple paste/drop events on the welcome screen share one new chat.
-  if (state.activeConversationId) return state.activeConversationId;
   if (conversationCreationPromise) return conversationCreationPromise;
-  conversationCreationPromise = createConversation();
-  try {
-    return await conversationCreationPromise;
-  } finally {
-    conversationCreationPromise = null;
-  }
+  if (state.activeConversationId) return state.activeConversationId;
+  return createConversation();
 }
 
 async function uploadFiles(fileList) {
@@ -2136,6 +2336,8 @@ function messageRequestPayload(content, attachmentIds) {
     verbosity: el.verbosity.value,
     max_output_tokens: Number(el.maxOutputTokens.value),
     use_code_interpreter: el.codeInterpreter.checked,
+    code_interpreter_memory_limit: el.codeMemoryLimit.value,
+    fresh_code_interpreter: el.codeInterpreter.checked && el.freshCodeInterpreter.checked,
     use_web_search: el.webSearch.checked,
     research_depth: "thorough",
     web_allowed_domains: parseDomainList(el.webAllowedDomains.value),
@@ -2193,6 +2395,7 @@ async function sendMessageWithContent(
     );
 
     const generation = registerGeneration(started.generation);
+    el.freshCodeInterpreter.checked = false;
     generation.attachments = pendingBeforeSend.filter((attachment) =>
       attachmentIds.includes(attachment.id)
     );
@@ -2586,6 +2789,7 @@ async function uploadProjectFiles(fileList) {
 }
 
 async function initialize() {
+  const request = openConversationRequest;
   try {
     state.catalog = await api("/api/catalog");
     document.title = state.catalog.title;
@@ -2594,6 +2798,7 @@ async function initialize() {
 
     await loadWorkspace();
 
+    if (request !== openConversationRequest) return;
     if (state.conversations.length) {
       await openConversation(state.conversations[0].id);
     } else {
@@ -2606,11 +2811,143 @@ async function initialize() {
 
 let statusRefreshInFlight = false;
 
+function fileCaptureActive(capture) {
+  return ["pending", "saving", "retrying"].includes(capture?.status);
+}
+
+function fileCaptureLabel(capture) {
+  const saved = capture.saved_count || 0;
+  const requested = capture.requested_count || 0;
+  const unresolved = capture.unresolved_count || 0;
+  const pending = capture.pending_count || 0;
+  let label = `${saved} files saved locally.`;
+  if (requested) label += ` ${capture.saved_requested_count || 0} of ${requested} linked downloads saved.`;
+  if (capture.status === 'unavailable') {
+    return `${label} Automatic checking stopped. Open File status or click a missing link to retry retrieval.`;
+  }
+  if (capture.current_bytes > 0) {
+    label += ` ${(capture.current_bytes / 1048576).toFixed(1)} MB received`;
+    if (capture.current_size > 0) label += ` of ${(capture.current_size / 1048576).toFixed(1)} MB`;
+    return `${label} for the current file. Downloads update automatically.`;
+  }
+  if (capture.status === 'retrying') {
+    label += unresolved ? ` Waiting for ${unresolved} missing linked download${unresolved === 1 ? '' : 's'}.`
+      : pending ? ` Waiting to retry ${pending} file download${pending === 1 ? '' : 's'}.` : ' Waiting for provider file records.';
+    if (capture.next_retry_at) label += ` Next check in ${Math.max(0, Math.ceil(capture.next_retry_at - Date.now() / 1000))} seconds.`;
+  } else {
+    label += unresolved ? ` Checking ${unresolved} missing linked download${unresolved === 1 ? '' : 's'}.`
+      : ' Checking provider files.';
+  }
+  return `${label} Downloads update automatically; the chat does not need to stay open.`;
+}
+
+function fileStatusElement(message, conversationId) {
+  const details = document.createElement('details');
+  details.className = 'file-status workspace-files';
+  const summary = document.createElement('summary');
+  summary.textContent = 'File status';
+  details.appendChild(summary);
+  const body = document.createElement('div');
+  details.appendChild(body);
+  const refresh = document.createElement('button');
+  refresh.type = 'button';
+  refresh.className = 'message-action';
+  refresh.textContent = 'Refresh file status';
+  details.appendChild(refresh);
+  const load = async () => {
+    if (refresh.disabled) return;
+    refresh.disabled = true;
+    body.textContent = 'Checking saved file records...';
+    try {
+      const result = await api(`/api/conversations/${conversationId}/messages/${message.id}/files/status`);
+      body.replaceChildren();
+      const overview = document.createElement('p');
+      overview.textContent = `${result.local_file_count} files from this response are saved locally. ${result.saved_requested_count} of ${result.requested_count} linked downloads have an exact local match.`;
+      body.appendChild(overview);
+      for (const file of result.linked_files) {
+        const item = document.createElement('div');
+        item.className = 'file-status-item';
+        const path = document.createElement('code');
+        path.textContent = file.sandbox_path;
+        item.appendChild(path);
+        const description = document.createElement('p');
+        description.textContent = {
+          saved: 'Saved locally.',
+          ambiguous: 'More than one saved file matches this path. Inspect the versions below.',
+          download_pending: 'The provider supplied a file ID, but a local copy is not available yet.',
+          unmatched: 'No saved file or provider file ID matches this link. This does not establish whether the file existed in the sandbox.',
+        }[file.status] || 'Status unavailable.';
+        if (file.http_status) description.textContent += ` Provider HTTP status: ${file.http_status}.`;
+        item.appendChild(description);
+        const addDownload = (download, candidate) => {
+          const link = document.createElement('a');
+          link.className = 'generated-file';
+          link.href = download.url;
+          link.download = download.filename;
+          link.textContent = candidate
+            ? `${download.sandbox_path || download.filename} (${download.scope === 'earlier_response' ? 'earlier response' : 'this response'}, ${(download.size_bytes / 1048576).toFixed(2)} MB)`
+            : `Download ${download.filename}`;
+          item.appendChild(link);
+        };
+        if (file.download) addDownload(file.download, false);
+        if (file.candidates.length) {
+          const note = document.createElement('p');
+          note.textContent = 'Saved candidates with this filename. These have not been substituted for the requested file:';
+          item.appendChild(note);
+          file.candidates.forEach(candidate => addDownload(candidate, true));
+        }
+        body.appendChild(item);
+      }
+    } catch (error) {
+      body.textContent = error.message;
+    } finally {
+      refresh.disabled = false;
+    }
+  };
+  refresh.addEventListener('click', load);
+  details.addEventListener('toggle', () => { if (details.open && !body.childNodes.length) load(); });
+  return details;
+}
+
+async function refreshFileSaves() {
+  const conversation = state.activeConversation;
+  if (!conversation) return;
+  for (const message of conversation.messages || []) {
+    if (!fileCaptureActive(message.metadata?.file_capture)) continue;
+    const metadata = await api(`/api/conversations/${conversation.id}/messages/${message.id}/files`);
+    if (state.activeConversation !== conversation) return;
+    const row = [...el.messages.querySelectorAll(".message-row")].find(item => item.dataset.messageId === message.id);
+    const selection = document.getSelection();
+    if (!row || row.querySelector("[data-recovering], textarea") ||
+        (selection && !selection.isCollapsed && row.contains(selection.anchorNode))) continue;
+    const changed = ["generated_files", "workspace_sources", "file_errors"].some(
+      key => JSON.stringify(metadata[key] || []) !== JSON.stringify(message.metadata[key] || []));
+    Object.assign(message.metadata, metadata);
+    if (!changed && fileCaptureActive(metadata.file_capture)) {
+      const progress = row.querySelector(".file-capture-progress");
+      if (progress) progress.textContent = fileCaptureLabel(metadata.file_capture);
+      continue;
+    }
+    const top = el.messages.scrollTop;
+    const above = row.getBoundingClientRect().bottom <= el.messages.getBoundingClientRect().top;
+    const height = row.offsetHeight;
+    const opened = [...row.querySelectorAll("details")].map(details => details.open);
+    const replacement = messageElement(message);
+    replacement.querySelectorAll("details").forEach((details, index) => { details.open = opened[index] || false; });
+    const inspection = row.querySelector('.file-status');
+    if (inspection) replacement.querySelector('.file-status')?.replaceWith(inspection);
+    clearMathTypeset(row);
+    row.replaceWith(replacement);
+    el.messages.scrollTop = followLatest ? el.messages.scrollHeight : top + (above ? replacement.offsetHeight - height : 0);
+  }
+}
+
 async function refreshConversationStatuses() {
   if (document.hidden || !state.catalog || statusRefreshInFlight) return;
   statusRefreshInFlight = true;
   try {
     await loadConversations();
+    await refreshFileSaves();
     for (const generation of state.generations.values()) {
       if (!ACTIVE_GENERATION_STATUSES.has(generation.status) && !generation.finalized && !generation.finalizing) {
         await finalizeGeneration(generation);

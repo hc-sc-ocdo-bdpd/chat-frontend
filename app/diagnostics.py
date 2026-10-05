@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from typing import Any
 
 
@@ -33,14 +34,33 @@ def error_details(value: Any) -> dict[str, Any]:
         if headers.get(name):
             result[name] = headers[name]
     # Azure sometimes only supplies the support ID inside the error message.
-    match = re.search(r"request ID\s+([a-zA-Z0-9-]+)", result["message"], re.I)
-    if match and not result["request_id"]:
-        result["request_id"] = match.group(1)
+    match = re.search(r"request ID\s+([a-zA-Z0-9_-]+)", result["message"], re.I)
+    if match:
+        result["support_request_id"] = match.group(1)
+        if not result["request_id"]:
+            result["request_id"] = match.group(1)
     return {key: val for key, val in result.items() if val is not None}
 
 
 def response_details(response: Any) -> dict[str, Any]:
     result = {name: field(response, name) for name in ("id", "status", "created_at", "model")}
+    output = field(response, 'output') or []
+    tools = [item for item in output if field(item, 'type') in {
+        'code_interpreter_call', 'web_search_call', 'file_search_call', 'function_call'}]
+    statuses = Counter((field(item, 'type'), field(item, 'status', 'unknown')) for item in tools)
+    result['output_summary'] = {
+        'item_count': len(output), 'tool_call_count': len(tools),
+        'tool_status_counts': [dict(type=kind, status=status, count=count)
+                               for (kind, status), count in statuses.items()],
+        'container_count': len({field(item, 'container_id') for item in tools
+                                if field(item, 'container_id')}),
+    }
+    execution = execution_summary(response)
+    if execution["call_count"]:
+        result['output_summary']['execution'] = execution
+    if tools:
+        result['output_summary']['last_tool'] = {
+            key: field(tools[-1], key) for key in ('id', 'type', 'status')}
     reason = field(field(response, "incomplete_details"), "reason")
     if reason:
         result["incomplete_reason"] = reason
@@ -58,6 +78,49 @@ def response_details(response: Any) -> dict[str, Any]:
             if value is not None:
                 result["usage"][key] = {detail: value}
     return result
+
+
+_EXECUTION_FAILURE_PATTERNS = {
+    "out_of_memory": re.compile(r"\b(memoryerror|out of memory|oom|killed process)\b", re.I),
+    "kernel_crash": re.compile(r"\b(kernel|execution environment|runtime|sandbox)\b.{0,80}\b(crash(?:ed)?|died|terminated|unavailable|no longer accepting)\b", re.I | re.S),
+    "traceback": re.compile(r"traceback \(most recent call last\)", re.I),
+}
+
+
+def execution_summary(response: Any) -> dict[str, Any]:
+    """Return safe Code Interpreter health signals without source code or file content."""
+    output = field(response, "output") or []
+    calls = [item for item in output if field(item, "type") == "code_interpreter_call"]
+    statuses = Counter(str(field(item, "status", "unknown")) for item in calls)
+    signals = Counter()
+    for item in calls:
+        fragments = []
+        for entry in field(item, "outputs", []) or []:
+            if isinstance(entry, str):
+                fragments.append(entry)
+            elif field(entry, "type") == "logs":
+                fragments.append(str(field(entry, "logs", "")))
+        text = "\n".join(fragments)
+        for name, pattern in _EXECUTION_FAILURE_PATTERNS.items():
+            if pattern.search(text):
+                signals[name] += 1
+    assistant_text = []
+    for item in output:
+        if field(item, "type") != "message" or field(item, "role") != "assistant":
+            continue
+        for part in field(item, "content", []) or []:
+            if field(part, "type") == "output_text":
+                assistant_text.append(str(field(part, "text", "")))
+    text = "\n".join(assistant_text)
+    for name in ("out_of_memory", "kernel_crash"):
+        if _EXECUTION_FAILURE_PATTERNS[name].search(text):
+            signals[name] += 1
+    return {
+        "call_count": len(calls),
+        "status_counts": dict(statuses),
+        "signals": dict(signals),
+        "unhealthy": bool(signals.get("out_of_memory") or signals.get("kernel_crash")),
+    }
 
 
 def aggregate_usage(responses: list[dict[str, Any]]) -> dict[str, Any] | None:

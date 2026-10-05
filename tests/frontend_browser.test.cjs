@@ -458,11 +458,61 @@ test("sandbox downloads use exact paths and accept escaped Markdown links", asyn
   assert.equal(await link.innerText(), "Download report");
 });
 
+test("sandbox filenames, URL titles, and escape forms resolve consistently", async () => {
+  const examples = [
+    ['[File](sandbox:/mnt/data/report (final).zip)', '/mnt/data/report (final).zip'],
+    [String.raw`[File](sandbox:/mnt/data/report\(final\).zip)`, '/mnt/data/report(final).zip'],
+    ['[File](<sandbox:/mnt/data/report (final).zip>)', '/mnt/data/report (final).zip'],
+    ['[File](sandbox:/mnt/data/report.zip "A ) title")', '/mnt/data/report.zip'],
+    ['[File](sandbox:/mnt/data/report.zip "A ( title")', '/mnt/data/report.zip'],
+    [String.raw`[File]\(sandbox:/mnt/data/report.zip\)`, '/mnt/data/report.zip'],
+    ['[File](/mnt/data/report%20final.zip)', '/mnt/data/report final.zip'],
+    ['[File](sandbox:/mnt/data/a%2520b.zip)', '/mnt/data/a%20b.zip'],
+    ['[File](sandbox:/mnt/data/r%C3%A9sum%C3%A9.zip)', '/mnt/data/résumé.zip'],
+  ];
+  for (const [markdown, path] of examples) {
+    await render(markdown, [{ id: 'file', filename: 'file.zip', sandbox_path: path, url: '/test-download.csv' }]);
+    const link = page.locator('.message-download-link');
+    assert.equal(await link.count(), 1, markdown);
+    assert.equal(await link.getAttribute('href'), '/test-download.csv', markdown);
+    await render(markdown);
+    assert.equal(await page.locator('.message-download-link').getAttribute('data-sandbox-path'), path, markdown);
+  }
+});
+
+test("failed recovery can be retried without duplicated errors or losing the saved link on render", async () => {
+  let calls = 0;
+  await page.route('**/files/recover', route => {
+    calls++;
+    return calls < 3
+      ? route.fulfill({ status: 502, json: { detail: 'Temporarily unavailable.' } })
+      : route.fulfill({ json: { id: 'saved', url: '/test-download.csv', filename: 'result.csv', sandbox_path: '/mnt/data/result.csv' } });
+  });
+  await page.evaluate(() => {
+    state.activeConversation.messages = [{ id: 'answer', role: 'assistant', content: '[Get file](sandbox:/mnt/data/result.csv)',
+      metadata: { file_errors: [{ filename: '/mnt/data/result.csv' }] } }];
+    renderMessages(state.activeConversation.messages);
+  });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await page.locator('.message-download-link').click();
+    await page.getByText('Temporarily unavailable. Click the link to retry.', { exact: false }).waitFor();
+    await page.waitForFunction(() => !document.querySelector('[data-recovering]'));
+    assert.equal(await page.locator('span.file-recovery-status').count(), 1);
+  }
+  const pending = page.waitForEvent('download');
+  await page.locator('.message-download-link').click();
+  assert.equal((await readFile(await (await pending).path())).toString(), 'value\n42\n');
+  assert.equal(await page.locator('.file-retention-warning').count(), 0);
+  await page.evaluate(() => renderMessages(state.activeConversation.messages));
+  assert.equal(await page.locator('.message-download-link').getAttribute('href'), '/test-download.csv');
+  assert.equal(await page.locator('[data-sandbox-path]').count(), 0);
+});
+
 test("uncited sandbox links recover through the UI and download actual bytes", async () => {
   let recoveryCalls = 0;
   await page.route("**/api/conversations/a/messages/answer/files/recover", async route => {
     recoveryCalls++;
-    assert.equal(route.request().postDataJSON().sandbox_path, "sandbox:/mnt/data/result.csv");
+    assert.equal(route.request().postDataJSON().sandbox_path, "/mnt/data/result.csv");
     await route.fulfill({ json: { url: "/test-download.csv", filename: "result.csv" } });
   });
   await render("[Get CSV]\\(sandbox:/mnt/data/result.csv)");
@@ -476,12 +526,153 @@ test("uncited sandbox links recover through the UI and download actual bytes", a
   assert.equal(recoveryCalls, 1, "Subsequent clicks should use the retained file URL");
 });
 
+test("many extracted inputs stay collapsed while an output download remains visible", async () => {
+  const files = Array.from({ length: 50 }, (_, i) => ({ id: `input-${i}`, filename: `input-${i}.csv`,
+    kind: 'input_copy', url: '/test-download.csv' }));
+  files.push({ id: 'output', filename: 'result.csv', kind: 'output',
+    sandbox_path: '/mnt/data/result.csv', url: '/test-download.csv' });
+  await render('[Get result](sandbox:/mnt/data/result.csv)', files);
+  assert.equal(await page.locator('.workspace-files').getAttribute('open'), null);
+  assert.equal(await page.locator('.workspace-files .generated-file').count(), 50);
+  assert.equal(await page.locator('.generated-file:visible').count(), 1);
+  await page.getByText('Workspace files (50)', { exact: true }).click();
+  assert.equal(await page.locator('.generated-file:visible').count(), 51);
+  const downloading = page.waitForEvent('download');
+  await page.locator('.workspace-files .generated-file').first().click();
+  assert.equal((await readFile(await (await downloading).path())).toString(), 'value\n42\n');
+});
+
+test("pending workspace sources retry without leaving the chat and download real bytes", async () => {
+  let attempts = 0;
+  await page.route('**/api/conversations/a/file-sources/source/download?*', route => {
+    attempts++;
+    if (attempts === 1) return route.fulfill({ status: 502, json: { detail: 'Provider temporarily unavailable.' } });
+    return route.fulfill({ json: { id: 'local-file', url: '/test-download.csv', filename: 'result.csv',
+      kind: 'workspace', source_reference_id: 'source' } });
+  });
+  await page.evaluate(() => {
+    state.activeConversation.messages = [{ id: 'answer', role: 'assistant', content: 'Request failed.',
+      metadata: { workspace_sources: [{ id: 'source', filename: 'result.csv',
+        url: '/api/conversations/a/file-sources/source/download' }] } }];
+    renderMessages(state.activeConversation.messages);
+  });
+  await page.locator('.workspace-files summary').click();
+  const link = page.locator('[data-source-url]');
+  await link.click();
+  await page.getByText('Provider temporarily unavailable. Click the link to retry.', { exact: false }).waitFor();
+  assert.equal(page.url(), `${baseURL}/`);
+  const downloading = page.waitForEvent('download');
+  await link.click();
+  assert.equal((await readFile(await (await downloading).path())).toString(), 'value\n42\n');
+  assert.equal(attempts, 2);
+  await page.evaluate(() => renderMessages(state.activeConversation.messages));
+  assert.equal(await page.locator('[data-source-url]').count(), 0);
+  assert.equal(await page.locator('.workspace-files .generated-file').getAttribute('href'), '/test-download.csv');
+});
+
 test("expired sandbox files show a useful error without navigating away", async () => {
   await page.route("**/files/recover", route => route.fulfill({ status: 410, json: { detail: "The sandbox has expired." } }));
   await render("[Get ZIP](sandbox:/mnt/data/expired.zip)");
   await page.locator(".message-download-link").click();
   await page.getByText("The sandbox has expired. Click the link to retry.").waitFor();
   assert.equal(page.url(), `${baseURL}/`);
+});
+
+test("pending file saves update links automatically and preserve the reader's scroll position", async () => {
+  let ready = false;
+  await page.route('**/api/conversations/a/messages/answer/files', route => route.fulfill({ json: {
+    file_capture: { status: ready ? 'completed' : 'saving', saved_count: ready ? 1 : 0, current_bytes: 1048576 },
+    generated_files: ready ? [{ id: 'saved', filename: 'result.csv', sandbox_path: '/mnt/data/result.csv',
+      kind: 'output', url: '/test-download.csv' }] : [], workspace_sources: [], file_errors: [],
+  } }));
+  await page.evaluate(() => {
+    state.activeConversation.messages = [
+      ...Array.from({ length: 35 }, (_, index) => ({ id: `old-${index}`, role: 'user',
+        content: ('Earlier context ' + index + '\n').repeat(8), metadata: {} })),
+      { id: 'answer', role: 'assistant', content: '[Download](sandbox:/mnt/data/result.csv)',
+        metadata: { file_capture: { status: 'pending' } } },
+    ];
+    renderMessages(state.activeConversation.messages);
+  });
+  await page.locator('.file-capture-progress').waitFor();
+  await page.locator('#messages').hover();
+  await page.mouse.wheel(0, -600);
+  await page.locator('#messages').evaluate(element => { element.scrollTop = 200; });
+  await page.waitForTimeout(100);
+  const top = await page.locator('#messages').evaluate(element => element.scrollTop);
+  assert.ok(top < 1000, 'The reader has scrolled away from the answer');
+  await page.evaluate(() => refreshFileSaves());
+  assert.ok((await page.locator('.file-capture-progress').textContent()).includes('1.0 MB received'));
+  ready = true;
+  await page.evaluate(() => refreshFileSaves());
+  assert.equal(await page.locator('.message-download-link').getAttribute('href'), '/test-download.csv');
+  assert.equal(await page.locator('.file-capture-progress').count(), 0);
+  assert.ok(Math.abs((await page.locator('#messages').evaluate(element => element.scrollTop)) - top) < 2);
+  const pending = page.waitForEvent('download');
+  await page.locator('.message-download-link').click();
+  assert.equal((await readFile(await (await pending).path())).toString(), 'value\n42\n');
+});
+
+test("sending while New chat is still loading waits for that chat instead of using the previous chat", async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const created = conversation('slow-new');
+  await page.route('**/api/conversations', async route => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    await gate;
+    fixture.conversations.unshift(created);
+    return route.fulfill({ json: created });
+  });
+  await page.locator('#new-chat').click();
+  await page.locator('#message-input').fill('This belongs in the new chat');
+  await page.locator('#message-input').press('Enter');
+  assert.equal(fixture.sent.length, 0);
+  release();
+  await until(() => fixture.sent.length === 1);
+  assert.equal(fixture.sent[0].conversationId, 'slow-new');
+  assert.equal(fixture.sent[0].content, 'This belongs in the new chat');
+});
+
+test("file recovery distinguishes saved workspace files from missing links and exposes local candidates", async () => {
+  let calls = 0;
+  const capture = { status: 'retrying', phase: 'waiting', saved_count: 135, source_count: 135,
+    pending_count: 0, requested_count: 3, saved_requested_count: 0, unresolved_count: 3,
+    next_retry_at: Date.now() / 1000 + 60 };
+  await page.route('**/api/conversations/a/messages/answer/files/status', route => {
+    calls += 1;
+    return route.fulfill({ json: { local_file_count: 135, requested_count: 3, saved_requested_count: 0,
+      linked_files: [{ filename: 'source.zip', sandbox_path: '/mnt/data/source.zip', status: 'unmatched',
+        source_count: 0, http_status: null, download: null, candidates: [{ id: 'candidate', filename: 'source.zip',
+          sandbox_path: '/mnt/data/other/source.zip', scope: 'earlier_response', size_bytes: 123,
+          url: '/test-download.csv' }] }] } });
+  });
+  await page.route('**/api/conversations/a/messages/answer/files', route => route.fulfill({ json: {
+    file_capture: capture, generated_files: [], workspace_sources: [], file_errors: [],
+  } }));
+  await page.evaluate(capture => {
+    state.activeConversation.messages = [{ id: 'answer', role: 'assistant',
+      content: '[ZIP](sandbox:/mnt/data/source.zip)', metadata: { file_capture: capture } }];
+    renderMessages(state.activeConversation.messages);
+  }, capture);
+  const progress = page.locator('.file-capture-progress');
+  assert.match(await progress.textContent(), /135 files saved locally\. 0 of 3 linked downloads saved/);
+  assert.match(await progress.textContent(), /Waiting for 3 missing linked downloads/);
+  assert.doesNotMatch(await progress.textContent(), /Saving files/);
+  await page.getByText('File status', { exact: true }).click();
+  await page.getByText('Saved candidates with this filename.', { exact: false }).waitFor();
+  assert.match(await page.locator('.file-status-item code').textContent(), /\/mnt\/data\/source.zip/);
+  assert.match(await page.locator('.file-status .generated-file').textContent(), /earlier response/);
+  assert.equal(await page.locator('.message-download-link').getAttribute('href'), '#');
+  const download = page.waitForEvent('download');
+  await page.locator('.file-status .generated-file').click();
+  assert.equal((await readFile(await (await download).path())).toString(), 'value\n42\n');
+  await page.getByText('Refresh file status', { exact: true }).click();
+  await until(() => calls === 2);
+  capture.status = 'unavailable';
+  await page.evaluate(() => refreshFileSaves());
+  assert.match(await progress.textContent(), /Automatic checking stopped/);
+  assert.match(await progress.textContent(), /135 files saved locally/);
+  assert.equal(await page.locator('.file-status').getAttribute('open'), '');
 });
 
 test("stale status snapshots cannot revive a completed generation", async () => {

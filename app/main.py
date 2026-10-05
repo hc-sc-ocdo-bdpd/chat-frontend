@@ -9,10 +9,9 @@ import shutil
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import uvicorn
@@ -22,21 +21,26 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from .config import AppConfig, EndpointConfig, ModelConfig, load_config
-from . import artifacts
+from . import artifacts, file_reads, file_status
 from .file_bundles import SourceFile, bundle_prompt, plan_files, upload_bundle
+from .file_capture import LiveFileCapture
+from .file_archive import FileArchiver
+from .file_inputs import InputFileIndex, current_versions, select_inputs
 from .response_stream import ResumableResponseStream
 from .provider import make_client
 from .db import Database
-from .diagnostics import error_details, failure_message, field, response_details
+from .diagnostics import error_details, execution_summary, failure_message, field, response_details
 from .jobs import (
     ACTIVE_GENERATION_STATUSES,
     TERMINAL_GENERATION_STATUSES,
     GenerationJob,
 )
 from .provider import (
+    _decode_sharded_file,
+    LARGE_FILE_SHARD_BYTES,
+    LARGE_FILE_SHARD_THRESHOLD_BYTES,
     build_history_input,
     download_generated_file,
-    extract_generated_files,
     extract_web_research,
     stream_response,
     supports_context_stuffing,
@@ -80,6 +84,9 @@ GENERATED_DIR = DATA_DIR / "generated"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 GENERATED_DIR.mkdir(parents=True, exist_ok=True)
 
+FILE_EXPORT_PREFLIGHT_MODE = os.getenv("APP_FILE_EXPORT_PREFLIGHT", "auto").strip().lower()
+FILE_EXPORT_PREFLIGHT_TOKEN_THRESHOLD = int(os.getenv("APP_FILE_EXPORT_PREFLIGHT_TOKEN_THRESHOLD", "65536"))
+
 config: AppConfig = load_config(CONFIG_PATH)
 db = Database(DATA_DIR / "app.db")
 provider_reconciliation = db.reconcile_provider_ids(
@@ -100,7 +107,15 @@ if any(provider_reconciliation.values()):
 @asynccontextmanager
 async def lifespan(_app):
     _shutting_down.clear()
+    # Incomplete writes have no download record. Sources are persisted before
+    # copying, so a restart can safely retry them without keeping orphan bytes.
+    for partial in GENERATED_DIR.glob('*/*.part'):
+        try:
+            partial.unlink(missing_ok=True)
+        except OSError:
+            logger.warning('Could not remove an interrupted file transfer')
     restore_generations()
+    file_archiver().restore()
     yield
     _shutting_down.set()
     # Keep Azure background requests running. A new process attaches by ID.
@@ -125,10 +140,108 @@ async def fresh_client_assets(request, call_next):
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 _shutting_down = threading.Event()
-_file_recovery_lock = threading.RLock()
 _generation_lock = threading.RLock()
 _generations: dict[str, GenerationJob] = {}
 _active_generation_by_conversation: dict[str, str] = {}
+_file_archivers = {}
+
+
+def file_archiver():
+    with _generation_lock:
+        if db not in _file_archivers:
+            endpoints = dict(config.endpoints)
+            _file_archivers[db] = FileArchiver(db, GENERATED_DIR, endpoints.__getitem__,
+                make_client, download_generated_file, generated_file_metadata, _shutting_down)
+        return _file_archivers[db]
+
+
+def _source_identity(source):
+    return (source.get('container_id'), source.get('file_id'))
+
+
+def _dedupe_sources(*groups):
+    result = {}
+    for group in groups:
+        for source in group or []:
+            key = _source_identity(source)
+            if not key[1]:
+                continue
+            result[key] = {**result.get(key, {}), **{k: v for k, v in source.items() if v is not None}}
+    return list(result.values())
+
+
+def _remembered_direct_citations(conversation_id, owner_id, endpoint_id):
+    """Return exact file citations seen on the stream, including pathless Azure citations.
+
+    Container listings carry an ``origin`` field. Annotation/file-path references do not,
+    which lets us recover late streamed citations without treating arbitrary workspace
+    files as user-visible outputs.
+    """
+    return [row['source'] for row in db.file_sources(conversation_id, owner_id=owner_id)
+            if row['endpoint_id'] == endpoint_id and row['source'].get('file_id')
+            and row['source'].get('origin') is None]
+
+
+def file_capture_plan(conversation_id, owner_id, endpoint, response, text, downloads, errors):
+    containers, citations, paths = artifacts.references(response)
+    paths.update(artifacts.linked_paths(text))
+
+    # Azure can stream a container_file_citation separately from the terminal
+    # response. Those citations are synchronously checkpointed to artifact_sources,
+    # so include them even when the citation only has filename/container_id/file_id
+    # and no /mnt/data path. A provider file ID is already an exact identity.
+    direct_citations = _dedupe_sources(
+        citations,
+        _remembered_direct_citations(conversation_id, owner_id, endpoint.id),
+    )
+    path_sources = [r['source'] for r in db.file_sources(conversation_id, owner_id=owner_id)
+                    if r['endpoint_id'] == endpoint.id and r['source'].get('sandbox_path') in paths]
+    owner = db.get_message(owner_id)
+    pending_ids = {s['id'] for s in owner['metadata'].get('workspace_sources', [])}
+    if pending_ids:
+        path_sources.extend(row['source'] for row in db.file_sources(conversation_id)
+                            if row['endpoint_id'] == endpoint.id and file_source_id(row) in pending_ids
+                            and row['source'].get('sandbox_path') in paths)
+    sources = _dedupe_sources(direct_citations, path_sources)
+    containers = list(dict.fromkeys(containers + [s['container_id'] for s in sources if s.get('container_id')]))
+
+    unresolved = paths - {d.get('sandbox_path') for d in downloads}
+    pending = pending_file_sources(conversation_id, owner_id, paths=paths)
+    saved_source_ids = {(row.get('source_container_id'), row.get('source_file_id'))
+                        for row in db.list_message_generated_files(owner_id)
+                        if artifacts.local_file(GENERATED_DIR, row)}
+    pending_citations = [source for source in direct_citations
+                         if _source_identity(source) not in saved_source_ids]
+    if not (unresolved or pending or pending_citations or errors):
+        return None
+    ids = list(dict.fromkeys([field(response, 'id')] + response_ids_for_message(conversation_id)))
+    cited_only = {key for key in map(_source_identity, direct_citations)
+                  if key not in {_source_identity(source) for source in path_sources}}
+    saved_cited_only = sum(key in saved_source_ids for key in cited_only)
+    return {'status': 'pending', 'endpoint_id': endpoint.id, 'source_owner_id': owner_id,
+            'containers': containers, 'citations': sources, 'paths': sorted(paths),
+            'response_id': field(response, 'id'), 'response_ids': [rid for rid in ids if rid],
+            'started_at': time.time(), 'unresolved_count': len(unresolved),
+            'requested_count': len(paths) + len(cited_only),
+            'saved_requested_count': len(paths) - len(unresolved) + saved_cited_only,
+            'saved_count': len(downloads),
+            # A container can contain hundreds of inputs, intermediates, and
+            # temporary files. Keep only files the assistant actually linked
+            # or cited in its answer. Explicit recovery still accepts one
+            # requested sandbox path at a time.
+            'capture_workspace': False}
+
+
+def start_file_archive(message):
+    if message and message.get('metadata', {}).get('file_capture'):
+        file_archiver().start(message['id'])
+
+
+def public_file_capture(state):
+    return {key: state[key] for key in ('status', 'started_at', 'completed_at', 'last_progress_at',
+        'attempts', 'saved_count', 'source_count', 'unresolved_count', 'current_bytes', 'current_size',
+        'phase', 'pending_count', 'requested_count', 'saved_requested_count', 'last_saved_at', 'next_retry_at')
+        if key in (state or {})}
 
 
 def get_endpoint_and_model(
@@ -154,6 +267,8 @@ def normalize_message_provider(
 
 
 def validate_message_options(payload: MessageCreate, model: ModelConfig) -> None:
+    if payload.fresh_code_interpreter and not payload.use_code_interpreter:
+        raise HTTPException(status_code=400, detail="Enable Code Interpreter to start a fresh sandbox")
     if payload.reasoning_effort not in model.reasoning_efforts:
         raise HTTPException(
             status_code=400,
@@ -176,6 +291,101 @@ def validate_message_options(payload: MessageCreate, model: ModelConfig) -> None
         )
 
 
+def _historical_attachments(conversation_id: str) -> list[dict[str, Any]]:
+    """Return every still-present upload used in the conversation, once."""
+    result = []
+    seen = set()
+    for message in db.list_messages(conversation_id):
+        if message.get("role") != "user":
+            continue
+        for attachment_id in message.get("metadata", {}).get("attachment_ids", []):
+            if attachment_id in seen:
+                continue
+            try:
+                attachment = db.get_attachment(attachment_id)
+            except KeyError:
+                continue
+            if attachment.get("conversation_id") == conversation_id:
+                seen.add(attachment_id)
+                result.append(attachment)
+    return result
+
+
+def _probe_code_container(endpoint: EndpointConfig, container_id: str) -> dict[str, Any]:
+    """Verify an exact container with GET only. Never replace state on a transient read error."""
+    client = make_client(endpoint)
+    try:
+        request_client = client.with_options(timeout=20.0, max_retries=0)
+        container = request_client.containers.retrieve(container_id=container_id)
+        status = str(field(container, "status", "active") or "active").lower()
+        if status in {"expired", "deleted", "failed", "error"}:
+            return {"usable": False, "reason": f"container_{status}", "status": status}
+        return {
+            "usable": True,
+            "status": status,
+            "memory_limit": str(field(container, "memory_limit", "") or "").lower() or None,
+        }
+    except Exception as exc:
+        status_code = getattr(exc, "status_code", None)
+        if status_code in {404, 410}:
+            return {"usable": False, "reason": "container_expired", "http_status": status_code}
+        raise RuntimeError(
+            "Could not verify the existing Code Interpreter sandbox. No new generation was submitted. Retry to preserve its state."
+        ) from exc
+    finally:
+        close = getattr(client, "close", None)
+        if callable(close):
+            close()
+
+
+def _select_code_container(
+    conversation: dict[str, Any], endpoint: EndpointConfig, model: ModelConfig,
+    payload: MessageCreate,
+) -> dict[str, Any]:
+    """Choose whether to reuse the exact previous sandbox or rehydrate a new one."""
+    result = {"container_id": None, "fresh": False, "reason": "no_previous_sandbox"}
+    if not payload.use_code_interpreter:
+        return result
+    if payload.fresh_code_interpreter:
+        return {**result, "fresh": True, "reason": "requested"}
+    if payload.attachment_ids:
+        return {**result, "fresh": True, "reason": "new_attachments"}
+    response_id = conversation.get("previous_response_id")
+    same_chain = (
+        response_id
+        and conversation.get("previous_endpoint_id") == endpoint.id
+        and conversation.get("previous_model_id") == model.id
+    )
+    if not same_chain:
+        return result
+
+    saved = db.get_saved_response(conversation["id"], endpoint.id, response_id)
+    if saved and execution_summary(saved).get("unhealthy"):
+        return {**result, "fresh": True, "reason": "previous_execution_failed"}
+    if not saved or saved.get("status") != "incomplete":
+        return {**result, "reason": "provider_response_chain"}
+
+    containers = artifacts.references(saved or {})[0]
+    if not containers:
+        containers = db.list_containers(conversation["id"], endpoint.id)
+    if not containers:
+        return {**result, "fresh": True, "reason": "previous_container_unknown"}
+
+    container_id = containers[-1] if saved and artifacts.references(saved)[0] else containers[0]
+    probe = _probe_code_container(endpoint, container_id)
+    if not probe.get("usable"):
+        return {**result, "fresh": True, "reason": probe.get("reason", "container_unavailable"), "probe": probe}
+    actual_memory = probe.get("memory_limit")
+    if actual_memory and actual_memory != payload.code_interpreter_memory_limit:
+        return {**result, "fresh": True, "reason": "memory_limit_changed", "probe": probe}
+    return {
+        "container_id": container_id,
+        "fresh": False,
+        "reason": "reused_previous_container",
+        "probe": probe,
+    }
+
+
 def stream_event_error(event: Any) -> str:
     response = field(event, "response")
     return failure_message(response) if response is not None else error_details(event)["message"]
@@ -187,8 +397,37 @@ def sanitize_filename(filename: str) -> str:
     return name or "upload.bin"
 
 
+def _large_archive_member_counts(rows: list[dict[str, Any]]) -> list[tuple[str, int]]:
+    """Inspect local ZIP central directories without extracting anything.
+
+    A Code Interpreter container is capped at 1000 total files. Large source
+    archives are therefore dangerous even when the ZIP itself is a single input
+    file. Surface exact counts to the model so it can read/extract selectively.
+    """
+    results: list[tuple[str, int]] = []
+    seen: set[str] = set()
+    for row in rows:
+        name = str(row.get("original_name") or row.get("stored_name") or "")
+        stored = row.get("stored_name")
+        if not stored or not name.lower().endswith(".zip") or name in seen:
+            continue
+        seen.add(name)
+        path = UPLOAD_DIR / str(stored)
+        try:
+            if path.is_file():
+                with zipfile.ZipFile(path, "r") as archive:
+                    count = len(archive.infolist())
+                if count >= 300:
+                    results.append((name, count))
+        except (OSError, zipfile.BadZipFile, RuntimeError):
+            continue
+    return results
+
+
 def combined_instructions(
-    conversation: dict[str, Any], payload: MessageCreate | None = None
+    conversation: dict[str, Any], payload: MessageCreate | None = None,
+    *, sandbox_restarted: bool = False,
+    archive_member_counts: list[tuple[str, int]] | None = None,
 ) -> str:
     parts = [config.default_instructions.strip()]
     project_id = conversation.get("project_id")
@@ -205,12 +444,64 @@ def combined_instructions(
     if payload and payload.use_web_search:
         parts.append(
             "Web research instructions:\n"
-            "Perform thorough, multi-step web research before answering. "
-            "Use several credible and independent sources, open relevant "
+            "Use web research when the request needs external or current information. "
+            "Tasks based entirely on supplied files do not require web research. "
+            "When research is needed, "
+            "use several credible and independent sources, open relevant "
             "pages, compare evidence, resolve disagreements explicitly, and "
             "ground factual claims in citations returned by the web search "
             "tool. Prefer primary and official sources when available."
         )
+
+    if payload and payload.use_code_interpreter:
+        parts.append(
+            "Downloadable file instructions:\n"
+            "Write incremental project work to /mnt/data. Before memory-intensive processing or notebook "
+            "validation, create a compact checkpoint ZIP containing the current source, notebooks, and a progress "
+            "note. Exclude unchanged input datasets, virtual environments, caches, and temporary files. Create each "
+            "checkpoint in a completed Code Interpreter operation, close the ZIP, then reopen the exact checkpoint "
+            "path and verify that it is a regular nonempty file. Do not mention, preannounce, or link a checkpoint "
+            "path before that exact file has been written and verified. After verification, link the checkpoint "
+            "immediately in an assistant message before continuing. Use distinct checkpoint filenames. If this "
+            "request is continuing after a provider timeout, inspect every checkpoint path already mentioned in "
+            "the conversation before doing more work. If one was announced but is missing, create a recovery "
+            "checkpoint at that exact path from the current recoverable project state, verify it, and state in its "
+            "progress note that it is a recovery snapshot. "
+            "Code Interpreter containers have a hard 1000-file limit. Treat 700 files as the working ceiling. "
+            "Before extracting any ZIP, TAR, repository bundle, or archive, inspect its member count without extracting it. "
+            "If full extraction could push the container near 700 files, DO NOT extract it wholesale. Read members directly "
+            "with zipfile/tarfile, extract only the small subset currently needed, and remove disposable extracted files before "
+            "moving to the next batch. Never create virtual environments, node_modules trees, package caches, bytecode caches, "
+            "or thousands of one-file temporary outputs inside /mnt/data. Prefer compact archives, databases, and a small stable "
+            "working tree. After each verified checkpoint, clean disposable extraction/temp directories while preserving source, "
+            "notebooks, final artifacts, and checkpoint ZIPs. "
+            "Process large PDFs and notebook validation serially unless parallel memory use is demonstrably bounded. "
+            "Stream archive operations instead of loading complete archives into memory. "
+            "When the user asks for a downloadable artifact, create the final artifact as a regular file "
+            "under /mnt/data and use the exact path of that regular file in the final answer. Do not link "
+            "to a symlink, hard link, renamed alias, temporary path, directory, or a nicer filename that was "
+            "not actually written. As the last file-producing operation, write or byte-copy the final bytes "
+            "to the exact /mnt/data path you will link, close the file, reopen that exact path in binary mode, "
+            "and verify that it exists and has the expected nonzero size before replying. Link only paths that "
+            "you verified after the final write. If the exact path cannot be verified, do not claim that a "
+            "downloadable file is available."
+        )
+        if archive_member_counts:
+            inventory = "; ".join(f"{name}: {count} members" for name, count in archive_member_counts)
+            parts.append(
+                "Code Interpreter archive safety warning:\n"
+                f"The application inspected these attached ZIPs locally without extracting them: {inventory}. "
+                "Those member counts are large enough to threaten the 1000-file container limit. Do not extract "
+                "those archives wholesale. Read their manifests/member lists in place and extract only bounded subsets."
+            )
+
+        if sandbox_restarted:
+            parts.append(
+                "The previous Code Interpreter sandbox could not be reused, so this request is running in a new "
+                "sandbox. Conversation history, original chat attachments, and all outputs already saved by the "
+                "application are attached again. Inspect them for checkpoints before rebuilding. Python variables "
+                "and files that were never saved or linked cannot be transferred."
+            )
 
     return "\n\n".join(part for part in parts if part)
 
@@ -242,7 +533,7 @@ def conversation_context(
             conversation["project_id"], active_only=True
         )
 
-    retained_generated_files = db.list_generated_files(conversation["id"])
+    retained_generated_files = current_versions(db.list_generated_files(conversation["id"]))
     return attachments, project_files, retained_generated_files
 
 
@@ -251,6 +542,7 @@ def prepare_provider_files(
     attachments: list[dict[str, Any]],
     project_files: list[dict[str, Any]],
     generated_files: list[dict[str, Any]],
+    *, on_progress=None, cancel_event=None,
 ) -> tuple[list[str], list[tuple[dict[str, Any], str]]]:
     provider_file_ids: list[str] = []
     named_provider_files: list[tuple[dict[str, Any], str]] = []
@@ -269,19 +561,50 @@ def prepare_provider_files(
         )
         for row in rows
     ]
+    before_count = len(sources)
+    sources = select_inputs(sources)
+    if on_progress and len(sources) != before_count:
+        on_progress({'operation': 'select_files', 'status': 'ready',
+                     'source_count': len(sources), 'unchanged_input_copies': before_count - len(sources)})
     setters = {"attachment": db.set_provider_file,
                "project": db.set_project_provider_file,
                "generated": db.set_generated_provider_file}
-    for item in plan_files(sources):
+    def slot_cost(item):
+        if isinstance(item, list):
+            # Conservative ZIP overhead estimate; compression only reduces it.
+            size = sum(s.path.stat().st_size * 1.001 + 4096 +
+                       len(json.dumps(s.row, ensure_ascii=True)) * 3 for s in item) + 4096
+        else:
+            cached = item.row["provider_files"].get(endpoint.id)
+            if cached:
+                shard = _decode_sharded_file(cached)
+                return len(shard["file_ids"]) if shard else 1
+            size = item.path.stat().st_size
+        return max(1, int((size + LARGE_FILE_SHARD_BYTES - 1) // LARGE_FILE_SHARD_BYTES)) if size >= LARGE_FILE_SHARD_THRESHOLD_BYTES else 1
+
+    def upload(endpoint, path, name):
+        return upload_file(endpoint, path, name, cache_dir=DATA_DIR / "upload-parts",
+                           on_progress=on_progress, cancel_event=cancel_event)
+
+    planned = plan_files(sources, slot_cost=slot_cost)
+    for item in planned:
+        if cancel_event and cancel_event.is_set():
+            from .upload_session import UploadInterrupted
+            raise UploadInterrupted("File preparation stopped")
+        if on_progress:
+            rows = item if isinstance(item, list) else [item]
+            on_progress({"operation": "prepare_file", "status": "preparing",
+                         "source_count": len(rows),
+                         "size_bytes": sum(source.path.stat().st_size for source in rows)})
         if isinstance(item, list):
             row, provider_file_id = upload_bundle(
-                endpoint, item, DATA_DIR / "file-bundles", upload_file
+                endpoint, item, DATA_DIR / "file-bundles", upload
             )
         else:
             row = item.row
             provider_file_id = row["provider_files"].get(endpoint.id)
             if not provider_file_id:
-                provider_file_id = upload_file(endpoint, item.path, row["original_name"])
+                provider_file_id = upload(endpoint, item.path, row["original_name"])
                 setters[item.kind](row["id"], endpoint.id, provider_file_id)
         add_file(row, provider_file_id)
 
@@ -293,6 +616,7 @@ def build_input_payload(
     conversation: dict[str, Any],
     payload: MessageCreate,
     named_provider_files: list[tuple[dict[str, Any], str]],
+    allow_previous_response: bool = True,
 ) -> tuple[list[dict[str, Any]], str | None]:
     current_content: list[dict[str, str]] = [
         {"type": "input_text", "text": payload.content.strip()}
@@ -303,7 +627,7 @@ def build_input_payload(
     current_content.extend(
         {"type": "input_file", "file_id": provider_file_id}
         for file_row, provider_file_id in named_provider_files
-        if supports_context_stuffing(file_row["original_name"])
+        if supports_context_stuffing(file_row["original_name"]) and not _decode_sharded_file(provider_file_id)
     )
     current_input: dict[str, Any] = {
         "role": "user",
@@ -314,6 +638,7 @@ def build_input_payload(
         conversation.get("previous_response_id")
         and conversation.get("previous_endpoint_id") == payload.endpoint_id
         and conversation.get("previous_model_id") == payload.model_id
+        and allow_previous_response
     )
 
     if can_continue:
@@ -342,65 +667,609 @@ def generated_file_metadata(
     }
 
 
+def file_source_id(row):
+    source = row['source']
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(
+        [row['endpoint_id'], source['container_id'], source['file_id']])))
+
+
+def pending_file_sources(conversation_id, owner_id, *, paths=None):
+    saved = {(r.get('source_endpoint_id'), r.get('source_container_id'), r.get('source_file_id'), r['size_bytes'])
+             for r in db.list_generated_files(conversation_id) if artifacts.local_file(GENERATED_DIR, r)}
+    pending = {}
+    for row in db.file_sources(conversation_id, owner_id=owner_id):
+        source = row['source']
+        if paths is not None and source.get('sandbox_path') not in set(paths):
+            continue
+        if any(key[:3] == (row['endpoint_id'], source['container_id'], source['file_id'])
+               and (source.get('expected_bytes') is None or key[3] == source['expected_bytes']) for key in saved):
+            continue
+        source_id = file_source_id(row)
+        pending[source_id] = {'id': source_id, 'filename': source.get('filename') or source['file_id'],
+                             'url': f'/api/conversations/{conversation_id}/file-sources/{source_id}/download'}
+    return list(pending.values())
+
+
+@app.get('/api/conversations/{conversation_id}/file-sources/{source_id}/download')
+def download_file_source(conversation_id: str, source_id: str, message_id: str | None = None):
+    if message_id:
+        try:
+            message = db.get_message(message_id)
+        except KeyError:
+            raise HTTPException(404, 'Message not found.')
+        if message['conversation_id'] != conversation_id or message['role'] != 'assistant':
+            raise HTTPException(404, 'Message not found.')
+        metadata = message.get('metadata', {})
+        allowed = {item['id'] for item in metadata.get('workspace_sources', [])}
+        allowed.update(item.get('source_reference_id') for item in metadata.get('generated_files', []))
+        if source_id not in allowed:
+            raise HTTPException(404, 'File source not linked to this message.')
+    def deliver(row, path):
+        if message_id:
+            download = {**generated_file_metadata(conversation_id, row), 'kind': 'workspace',
+                        'source_reference_id': source_id}
+            db.attach_recovered_file(conversation_id, message_id, row, download)
+            return download
+        return FileResponse(path, filename=row['original_name'], media_type=row.get('content_type'))
+    match = next((r for r in db.file_sources(conversation_id) if file_source_id(r) == source_id), None)
+    if match is None:
+        raise HTTPException(404, 'File source not found in this conversation.')
+    source = match['source']
+    for row in reversed(db.list_generated_files(conversation_id)):
+        if (row.get('source_endpoint_id'), row.get('source_container_id'), row.get('source_file_id')) == (
+                match['endpoint_id'], source['container_id'], source['file_id']):
+            if source.get('expected_bytes') is not None and row['size_bytes'] != source['expected_bytes']:
+                continue
+            path = artifacts.local_file(GENERATED_DIR, row, verify=True)
+            if path:
+                return deliver(row, path)
+    endpoint = config.endpoints.get(match['endpoint_id'])
+    if endpoint is None:
+        raise HTTPException(409, 'The file source connection is unavailable.')
+    errors = []
+    records = artifacts.retain_sources(endpoint, [source], GENERATED_DIR, conversation_id,
+        download_generated_file, database=db, owner_id=message_id or match['owner_id'], errors=errors, refresh=False)
+    if not records:
+        raise HTTPException(502, 'The provider file could not be downloaded. Retry while its sandbox is available.')
+    row = records[0]
+    return deliver(row, GENERATED_DIR / row['stored_name'])
+
+
 def response_ids_for_message(conversation_id, message_id=None):
     messages = (db.list_messages_through(conversation_id, message_id) if message_id
                 else db.list_messages(conversation_id))
-    return [m["metadata"]["response_id"] for m in reversed(messages)
-            if m.get("metadata", {}).get("response_id")]
+    ids = [m['metadata']['response_id'] for m in reversed(messages)
+           if m.get('metadata', {}).get('response_id')]
+    return list(dict.fromkeys(ids + db.generation_response_ids(conversation_id, message_id)))
 
 
-def persist_generated_files(endpoint, response, conversation_id, *, owner_id=None, errors=None):
+def persist_generated_files(endpoint, response, conversation_id, *, owner_id=None, errors=None, refresh=True):
     errors = errors if errors is not None else []
-    containers, _, paths = artifacts.references(response)
+    containers, citations, paths = artifacts.references(response)
+    if owner_id:
+        saved_response = artifacts.raw(response)
+        saved_response.setdefault('id', field(response, 'id'))
+        db.remember_response(conversation_id, owner_id, endpoint.id, saved_response)
     db.remember_containers(conversation_id, endpoint.id, containers)
-    try:
-        sources = extract_generated_files(response, endpoint=endpoint)
-    except Exception as exc:
-        errors.append({"error": type(exc).__name__, "operation": "discover files"})
-        sources = artifacts.references(response)[1]
-    covered = {s.get("sandbox_path") for s in sources}
-    for path in sorted(paths - covered):
-        try:
-            ids = [field(response, "id")] + response_ids_for_message(conversation_id)
-            sources.append(artifacts.find_in_history(endpoint, ids, path, db.list_containers(conversation_id, endpoint.id)))
-        except Exception as exc:
-            errors.append({"filename": path, "error": str(exc)})
+
+    # A background stream can deliver the file annotation as a separate event
+    # while the terminal response object omits it. Stream events are checkpointed
+    # before finalization, so merge those exact citation IDs back in here. Never
+    # sweep container listings: only annotation-like sources without an origin are
+    # eligible for this recovery path.
+    remembered = (_remembered_direct_citations(conversation_id, owner_id, endpoint.id)
+                  if owner_id else [])
+    sources = _dedupe_sources(citations, remembered)
+    if any(not s['container_id'] and s.get('filename') == s['file_id'] for s in sources):
+        with make_client(endpoint).with_options(timeout=file_reads.timeout(15), max_retries=0) as client:
+            sources = artifacts.describe_sources(client, sources, paths)
+    if owner_id:
+        db.remember_file_sources(conversation_id, owner_id, endpoint.id, sources)
+    # Save exact citations before any potentially slow history lookup.
     records = artifacts.retain_sources(endpoint, sources, GENERATED_DIR, conversation_id,
-                                       download_generated_file, database=db, owner_id=owner_id, errors=errors)
+        download_generated_file, database=db, owner_id=owner_id, errors=errors, refresh=refresh)
+    covered = {r.get('sandbox_path') for r in records}
+    for path in sorted(paths - covered):
+        local = [f for f in db.list_generated_files(conversation_id)
+                 if f.get('message_id') == owner_id and f.get('sandbox_path') == path
+                 and artifacts.local_file(GENERATED_DIR, f, verify=True)]
+        matching = artifacts.choose_local(local)
+        if matching:
+            records.append(matching)
+            continue
+        try:
+            file_reads.check()
+            ids = [field(response, 'id')] + response_ids_for_message(conversation_id)
+            source = artifacts.find_in_history(endpoint, ids, path,
+                db.list_containers(conversation_id, endpoint.id),
+                saved_sources=db.list_file_sources(conversation_id, endpoint.id),
+                load_response=lambda rid: db.get_saved_response(conversation_id, endpoint.id, rid),
+                save_response=(lambda raw: db.remember_response(conversation_id, owner_id, endpoint.id, raw)) if owner_id else None)
+            records.extend(artifacts.retain_sources(endpoint, [source], GENERATED_DIR, conversation_id,
+                download_generated_file, database=db, owner_id=owner_id, errors=errors))
+        except Exception as exc:
+            errors.append({'filename': path, 'error': str(exc)})
+    resolved = {v for row in records for v in (row.get('sandbox_path'), row['original_name']) if v}
+    errors[:] = [e for e in errors if e.get('filename') not in resolved]
     return records, [generated_file_metadata(conversation_id, record) for record in records]
 
 
-def capture_code_files(endpoint, item, conversation_id, owner_id, errors):
-    containers, citations, _ = artifacts.references(item)
+def capture_code_files(endpoint, item, conversation_id, owner_id, errors, *, cancelled=None, on_progress=None):
+    if file_reads.stopped() or (cancelled and cancelled()):
+        return []
+    containers, citations, linked = artifacts.references(item)
+    if not containers and not citations:
+        return []
     db.remember_containers(conversation_id, endpoint.id, containers)
+    retained = []
     try:
-        with make_client(endpoint).with_options(timeout=30.0, max_retries=0) as client:
-            sources = artifacts.list_sources(client, containers)
-        artifacts.retain_sources(endpoint, sources + citations, GENERATED_DIR, conversation_id,
-                                 download_generated_file, database=db, owner_id=owner_id, errors=errors)
+        # A citation is sufficient to download, even if listing fails. Do not
+        # enumerate a whole Code Interpreter container here. It commonly holds
+        # user inputs, extracted members, checkpoints, and temporary artifacts
+        # that were never offered as downloads.
+        retained.extend(artifacts.retain_sources(
+            endpoint, citations, GENERATED_DIR, conversation_id,
+            download_generated_file, database=db, owner_id=owner_id, errors=errors,
+            refresh=bool(item.get('capture_final')), cancelled=cancelled, on_progress=on_progress
+        ))
+        missing = linked - {source.get('sandbox_path') for source in citations}
+        if missing and containers and not file_reads.stopped():
+            # Resolve only paths that appeared in the assistant output. This
+            # metadata lookup is deliberately path-scoped and never turns into
+            # a download of the rest of the container.
+            listing_errors = []
+            with make_client(endpoint).with_options(timeout=file_reads.timeout(30.0), max_retries=0) as client:
+                sources = artifacts.list_sources(client, containers, missing, errors=listing_errors,
+                                                 include_inputs=True)
+            # During streaming, a link can arrive before Azure publishes its
+            # container-file metadata. Treat that as an expected race, not a
+            # permanent file error. The final capture pass records failures only
+            # if the requested path is still unresolved after the response ends.
+            if item.get('capture_final'):
+                missing_name = next(iter(missing)) if len(missing) == 1 else None
+                errors.extend({**({'filename': missing_name} if missing_name else {}),
+                               'operation': 'resolve linked file', 'error': type(exc).__name__}
+                              for exc in listing_errors if not isinstance(exc, InterruptedError))
+            cited = {(s['container_id'], s['file_id']) for s in citations}
+            sources = [s for s in sources if (s['container_id'], s['file_id']) not in cited]
+            retained.extend(artifacts.retain_sources(
+                endpoint, sources, GENERATED_DIR, conversation_id,
+                download_generated_file, database=db, owner_id=owner_id, errors=errors,
+                refresh=bool(item.get('capture_final')), cancelled=cancelled,
+                on_progress=on_progress
+            ))
     except Exception as exc:
+        if isinstance(exc, InterruptedError):
+            return retained
         errors.append({"operation": "early file capture", "error": type(exc).__name__})
+    # A single file can be observed first by path and later by citation. Return
+    # each retained local artifact once so the live generation event stream can
+    # safely publish it without making the browser wait for assistant-message
+    # finalization.
+    unique = {}
+    for row in retained:
+        key = row.get('id') or (row.get('source_container_id'), row.get('source_file_id'))
+        unique[key] = row
+    return list(unique.values())
 
 
-def finish_file_capture(job, records, downloads):
+
+def _expanded_provider_ids(provider_file_ids):
+    expanded = []
+    for token in provider_file_ids:
+        shard = _decode_sharded_file(token)
+        expanded.extend(shard["file_ids"] if shard else [token])
+    return list(dict.fromkeys(expanded))
+
+
+def _needs_file_export_preflight(payload, use_code_interpreter):
+    if not use_code_interpreter:
+        return False
+    if FILE_EXPORT_PREFLIGHT_MODE in {"0", "false", "no", "never", "off"}:
+        return False
+    if FILE_EXPORT_PREFLIGHT_MODE in {"1", "true", "yes", "always", "on"}:
+        return True
+    return (
+        int(payload.max_output_tokens or 0) >= FILE_EXPORT_PREFLIGHT_TOKEN_THRESHOLD
+        or str(payload.reasoning_effort or "").lower() in {"xhigh", "max"}
+    )
+
+
+def _preflight_code_interpreter_container(
+    endpoint, model, provider_file_ids, generation_id, memory_limit="4g"
+):
+    """Create the real CI container and prove generated-file download before costly work.
+
+    This is intentionally a foreground, tiny response. The returned container is
+    then reused by the long/background response, so a passing probe validates the
+    same Azure container and the same container-files download route that recovery
+    will use later.
+    """
+    expanded_ids = _expanded_provider_ids(provider_file_ids)
+    if len(expanded_ids) > 50:
+        raise ValueError("Code Interpreter accepts at most 50 file IDs. Bundle the files before submitting.")
+
+    client = make_client(endpoint)
+    try:
+        create_kwargs = {
+            "name": f"chat-{str(generation_id)[:24]}",
+            "file_ids": expanded_ids,
+            "memory_limit": memory_limit,
+        }
+        container = client.with_options(timeout=60.0, max_retries=0).containers.create(**create_kwargs)
+        container_id = str(field(container, "id") or "")
+        if not container_id:
+            raise RuntimeError("Azure created no Code Interpreter container ID.")
+
+        nonce = uuid.uuid4().hex
+        probe_path = f"/mnt/data/__chat_file_export_probe_{nonce[:12]}.txt"
+        prompt = (
+            "Use Code Interpreter. This is a file-download preflight only. "
+            f"Write exactly this ASCII text to {probe_path}: {nonce}\\n"
+            "Close the file, reopen it, verify the bytes, and then cite/attach that exact file in your final message. "
+            "Do not create any other file."
+        )
+        request_client = client.with_options(timeout=90.0, max_retries=0)
+        response = request_client.responses.create(
+            model=model.deployment,
+            input=prompt,
+            tools=[{"type": "code_interpreter", "container": container_id}],
+            tool_choice={"type": "code_interpreter"},
+            text={"verbosity": "low"},
+            max_output_tokens=1024,
+            store=True,
+            include=["code_interpreter_call.outputs"],
+        )
+        raw = artifacts.raw(response)
+        containers, citations, _ = artifacts.references(raw)
+        if container_id not in containers:
+            containers.append(container_id)
+
+        candidates = {}
+        for source in citations:
+            if source.get("container_id") == container_id:
+                candidates[(container_id, source.get("file_id"))] = source
+        listing_errors = []
+        for delay in (0, 0.5, 1.0, 2.0):
+            if delay:
+                time.sleep(delay)
+            exact = artifacts.list_sources(
+                request_client, [container_id], {probe_path}, errors=listing_errors, include_inputs=True
+            )
+            for source in exact:
+                candidates[(source.get("container_id"), source.get("file_id"))] = source
+            if any(all(key) for key in candidates):
+                break
+
+        candidates = {key: source for key, source in candidates.items() if all(key)}
+        if not candidates:
+            detail = type(listing_errors[-1]).__name__ if listing_errors else "no cfile returned"
+            raise RuntimeError(f"Azure file-export probe created no downloadable container file ({detail}).")
+
+        # Prefer the exact path when available. Otherwise a sole citation is safe
+        # because the probe creates exactly one file with a unique nonce.
+        exact = [source for source in candidates.values()
+                 if source.get("sandbox_path") == probe_path or Path(str(source.get("filename") or "")).name == Path(probe_path).name]
+        if len(exact) == 1:
+            source = exact[0]
+        elif len(candidates) == 1:
+            source = next(iter(candidates.values()))
+        else:
+            raise RuntimeError("Azure returned several files for a one-file export probe.")
+
+        downloaded = download_generated_file(endpoint, source["container_id"], source["file_id"])
+        content = bytes(downloaded.content)
+        if nonce.encode("ascii") not in content:
+            raise RuntimeError("Azure returned a file ID for the probe, but its downloaded bytes did not match the probe.")
+
+        baseline = []
+        baseline_errors = []
+        for item in artifacts.list_sources(request_client, [container_id], None,
+                                           errors=baseline_errors, include_inputs=True):
+            if item.get("file_id"):
+                baseline.append(item["file_id"])
+        return {
+            "status": "passed",
+            "container_id": container_id,
+            "probe_response_id": field(response, "id"),
+            "probe_file_id": source.get("file_id"),
+            "probe_bytes": len(content),
+            "baseline_file_ids": list(dict.fromkeys(baseline)),
+            "memory_limit": memory_limit,
+        }
+    except Exception:
+        # Do not launch the expensive main inference if this throws. The container
+        # will expire naturally; keeping it briefly makes diagnostics possible.
+        raise
+    finally:
+        close = getattr(client, "close", None)
+        if callable(close):
+            close()
+
+
+def _recent_root_output_candidates(endpoint, container_id, baseline_file_ids, started_at, extensions):
+    """Return only new root-level assistant files, never the whole CI workspace."""
+    baseline = set(baseline_file_ids or [])
+    wanted_ext = {ext.lower() for ext in extensions if ext}
+    errors = []
+    with make_client(endpoint).with_options(timeout=30.0, max_retries=0) as client:
+        sources = artifacts.list_sources(client, [container_id], None, errors=errors, include_inputs=True)
+    result = []
+    for source in sources:
+        path = artifacts._container_path(source.get("sandbox_path") or "")
+        if not path or Path(path).parent.as_posix() != "/mnt/data":
+            continue
+        if source.get("file_id") in baseline:
+            continue
+        if source.get("origin") != "assistant":
+            continue
+        created = source.get("created_at")
+        if created is not None and float(created) + 5 < float(started_at):
+            continue
+        if wanted_ext and Path(path).suffix.lower() not in wanted_ext:
+            continue
+        if Path(path).name.startswith("__chat_file_export_probe_"):
+            continue
+        result.append(source)
+    result.sort(key=lambda row: float(row.get("created_at") or 0), reverse=True)
+    return result[:8], errors
+
+
+def _container_file_ids(endpoint, container_id):
+    """Take a metadata-only baseline so later recovery considers only new files."""
+    errors = []
+    with make_client(endpoint).with_options(timeout=30.0, max_retries=0) as client:
+        sources = artifacts.list_sources(client, [container_id], None, errors=errors, include_inputs=True)
+    transient = [exc for exc in errors if getattr(exc, "status_code", None) not in {404, 410}]
+    if transient:
+        raise RuntimeError(
+            "Could not inventory the existing Code Interpreter sandbox. No new generation was submitted."
+        ) from transient[-1]
+    return list(dict.fromkeys(source["file_id"] for source in sources if source.get("file_id")))
+
+
+def _repair_missing_sandbox_files(endpoint, model, container_id, previous_response_id, missing_paths):
+    """Ask the same stored response context to finish only missing file delivery.
+
+    This is a single synchronous repair turn against the already-live Code
+    Interpreter container. It is only used after the main response has completed
+    and promised /mnt/data links that the provider cannot resolve. The previous
+    response supplies the original task context, so the repair can finish
+    packaging from work already present in the sandbox instead of guessing from
+    filenames in the frontend.
+    """
+    paths = []
+    for value in missing_paths:
+        path = artifacts._container_path(value)
+        if path and path not in paths:
+            paths.append(path)
+    if not container_id or not previous_response_id or not paths:
+        return {}, []
+    if len(paths) > 8:
+        paths = paths[:8]
+
+    prompt = (
+        "File delivery repair only. Do not redo the user's research or analysis. "
+        "The immediately previous response promised downloadable files at the exact paths below, "
+        "but the application could not resolve them as downloadable container files.\n\n"
+        + "\n".join(f"- {path}" for path in paths)
+        + "\n\nUse Code Interpreter in the existing container. For each path, first check whether the exact "
+          "regular file already exists. If it exists, leave its bytes unchanged. If it does not exist, use the "
+          "work products already present in the container and the context of the previous response to finish only "
+          "the promised file packaging or final write at that exact path. Do not invent placeholder content, do not "
+          "substitute a different artifact merely because its filename looks similar, and do not repeat web research. "
+          "After writing, close and reopen each exact file, verify it is a non-empty regular file, and for ZIP files "
+          "run an integrity test. In your response, link only the exact paths you successfully verified. If a promised "
+          "artifact cannot be faithfully completed from the existing work, say so and do not create a fake file."
+    )
+
+    client = make_client(endpoint)
+    try:
+        request_client = client.with_options(timeout=300.0, max_retries=0)
+        result = request_client.responses.create(
+            model=model.deployment,
+            previous_response_id=previous_response_id,
+            input=prompt,
+            tools=[{'type': 'code_interpreter', 'container': container_id}],
+            tool_choice='required',
+            text={'verbosity': 'low'},
+            max_output_tokens=4096,
+            store=True,
+            include=['code_interpreter_call.outputs'],
+        )
+        raw = artifacts.raw(result)
+        if field(raw, 'status') not in {None, 'completed'}:
+            raise RuntimeError(f"File delivery repair ended with status {field(raw, 'status')!r}.")
+
+        _, citations, _ = artifacts.references(raw)
+        found = {}
+        for source in citations:
+            if source.get('sandbox_path') in paths:
+                found[(source.get('container_id'), source.get('file_id'))] = source
+
+        listing_errors = []
+        for delay in (0, 0.5, 1.0, 2.0):
+            if delay:
+                time.sleep(delay)
+            for source in artifacts.list_sources(
+                request_client, [container_id], set(paths), errors=listing_errors, include_inputs=True
+            ):
+                found[(source.get('container_id'), source.get('file_id'))] = source
+            resolved = {source.get('sandbox_path') for source in found.values()}
+            if set(paths).issubset(resolved):
+                break
+        if listing_errors and not found:
+            raise RuntimeError('Azure did not expose repaired files through the container file API.') from listing_errors[-1]
+        return raw, [source for key, source in found.items() if all(key)]
+    finally:
+        close = getattr(client, 'close', None)
+        if callable(close):
+            close()
+
+
+def _export_unpublished_sandbox_file(endpoint, model, container_id, sandbox_path):
+    """Force one existing sandbox file through a normal (non-background) CI response.
+
+    Azure occasionally leaves a real /mnt/data file visible to Code Interpreter but
+    omits both the container-file citation and the corresponding cfile resource.
+    Background retries cannot download such a path because the container API only
+    accepts file IDs. This sidecar request is intentionally tiny, synchronous, and
+    bound to the already-existing container. It byte-copies the requested file to a
+    fresh export path, then we resolve only that exact export path/citation.
+    """
+    source_path = artifacts._container_path(sandbox_path)
+    if not source_path or not container_id:
+        raise FileNotFoundError('The sandbox file cannot be exported without a valid container and /mnt/data path.')
+
+    safe_name = re.sub(r'[^\w.() -]', '_', Path(source_path).name)[:160] or 'download.bin'
+    token = uuid.uuid4().hex[:12]
+    export_path = f'/mnt/data/chat-export-{token}-{safe_name}'
+    prompt = (
+        'Use Code Interpreter on the existing container. Do not regenerate or recompute the requested artifact.\n'
+        f'Source file: {source_path}\n'
+        f'Export file: {export_path}\n\n'
+        'In Python, open the source in binary mode, read its bytes, write those exact bytes to the export file '
+        'as a new regular file, close it, reopen the export file, verify its size is greater than zero, and '
+        'compute SHA-256. Then provide a downloadable link to the export file. Do not link the source path, '
+        'do not create any other files, and do not summarize the original task.'
+    )
+
+    client = make_client(endpoint)
+    try:
+        request_client = client.with_options(timeout=180.0, max_retries=0)
+        baseline_errors = []
+        baseline = {
+            source.get('file_id')
+            for source in artifacts.list_sources(
+                request_client, [container_id], None, errors=baseline_errors, include_inputs=True
+            )
+            if source.get('file_id')
+        }
+        result = request_client.responses.create(
+            model=model.deployment,
+            input=prompt,
+            tools=[{'type': 'code_interpreter', 'container': container_id}],
+            tool_choice='required',
+            text={'verbosity': 'low'},
+            max_output_tokens=2048,
+            store=True,
+            include=['code_interpreter_call.outputs'],
+        )
+        raw = artifacts.raw(result)
+        _, citations, _ = artifacts.references(raw)
+
+        # Prefer a native container_file_citation. If Azure omitted the
+        # annotation again, check only the exact export path, never the whole
+        # workspace. Normal (non-background) execution often materializes the
+        # new file as a cfile even when the message annotation is absent.
+        candidates = {}
+        for source in citations:
+            name = Path(source.get('sandbox_path') or source.get('filename') or '').name
+            if name == Path(export_path).name:
+                candidates[(source.get('container_id'), source.get('file_id'))] = source
+        listing_errors = []
+        for source in artifacts.list_sources(
+            request_client, [container_id], {export_path}, errors=listing_errors, include_inputs=True
+        ):
+            candidates[(source.get('container_id'), source.get('file_id'))] = source
+
+        candidates = {key: value for key, value in candidates.items() if all(key)}
+        if len(candidates) != 1:
+            # Some Azure deployments publish a freshly written CI file under a
+            # provider-prefixed path even when Python wrote the requested root
+            # path. The sidecar creates exactly one file, so a single new
+            # assistant cfile is a safe identity match. This is deliberately
+            # based on a before/after file-ID delta, never filename guessing.
+            delta_errors = []
+            delta = [
+                source for source in artifacts.list_sources(
+                    request_client, [container_id], None, errors=delta_errors, include_inputs=True
+                )
+                if source.get('file_id') not in baseline
+                and source.get('origin') != 'user'
+            ]
+            export_name = Path(export_path).name
+            named = [source for source in delta
+                     if Path(source.get('sandbox_path') or source.get('filename') or '').name == export_name
+                     or Path(source.get('sandbox_path') or source.get('filename') or '').name.endswith('-' + export_name)]
+            if len(named) == 1:
+                source = named[0]
+                candidates = {(source.get('container_id'), source.get('file_id')): source}
+            elif len(delta) == 1:
+                source = delta[0]
+                candidates = {(source.get('container_id'), source.get('file_id')): source}
+            listing_errors.extend(delta_errors)
+
+        if len(candidates) != 1:
+            if listing_errors or baseline_errors:
+                cause = (listing_errors or baseline_errors)[-1]
+                raise RuntimeError(
+                    'Azure did not publish the forced export as a downloadable container file.'
+                ) from cause
+            raise FileNotFoundError(
+                'The requested sandbox path could not be exported as a downloadable file. '
+                'It may not exist in the live container.'
+            )
+
+        source = dict(next(iter(candidates.values())))
+        source['provider_sandbox_path'] = source.get('sandbox_path')
+        source['sandbox_path'] = source_path
+        source['filename'] = Path(source_path).name
+        return source, raw
+    finally:
+        close = getattr(client, 'close', None)
+        if callable(close):
+            close()
+
+
+def finish_file_capture(job, records, downloads, errors=None, *, input_index=None, linked=()):
     # Early files remain usable even if the final Azure response fails or omits citations.
     present = {r["id"] for r in records}
-    versions = {(r.get("source_container_id"), r.get("source_file_id")) for r in records}
-    for row in db.list_message_generated_files(job.user_message["id"]):
+    def identity(row):
+        return (row.get('source_endpoint_id'), row.get('source_container_id'),
+                row.get('sandbox_path') or row.get('source_file_id'))
+    versions = {identity(r) for r in records}
+    for row in reversed(db.list_message_generated_files(job.user_message["id"])):
         if row["id"] not in present:
-            if (row.get("source_container_id"), row.get("source_file_id")) in versions:
-                db.delete_staged_generated_file(row["id"], job.user_message["id"])
-                remove_generated_file_bytes([row])
+            if row.get('sandbox_path') not in set(linked):
                 continue
             records.append(row)
-            downloads.append(generated_file_metadata(job.conversation_id, row))
+            present.add(row['id'])
+            if identity(row) not in versions:
+                metadata = generated_file_metadata(job.conversation_id, row)
+                metadata['kind'] = 'workspace'
+                downloads.append(metadata)
+                versions.add(identity(row))
+    by_id = {row['id']: row for row in records}
+    for download in downloads:
+        if download.get('sandbox_path') in linked:
+            download['kind'] = 'output'
+        elif input_index and download['id'] in by_id and input_index.matches(by_id[download['id']]):
+            download['kind'] = 'input_copy'
     # Reused files already associated with earlier assistant messages stay there.
+    if errors is not None:
+        resolved = {v for row in downloads for v in (row.get('sandbox_path'), row.get('filename')) if v}
+        errors[:] = list({(error.get('filename'), error.get('operation'), error.get('error')): error
+                          for error in errors if error.get('filename') not in resolved}.values())
     return [r for r in records if not r.get("message_id") or r["message_id"] == job.user_message["id"]], downloads
+
+
+@app.get('/api/conversations/{conversation_id}/messages/{message_id}/files')
+def message_files(conversation_id: str, message_id: str):
+    try:
+        message = db.get_message(message_id)
+    except KeyError:
+        raise HTTPException(404, 'Message not found.')
+    if message['conversation_id'] != conversation_id or message['role'] != 'assistant':
+        raise HTTPException(404, 'Message not found.')
+    metadata = message['metadata']
+    return {**{key: metadata.get(key, []) for key in ('generated_files', 'workspace_sources', 'file_errors')},
+            'file_capture': public_file_capture(metadata.get('file_capture'))}
 
 
 @app.post("/api/conversations/{conversation_id}/messages/{message_id}/files/recover")
 def recover_message_file(conversation_id: str, message_id: str, payload: FileRecover):
-    with _file_recovery_lock:
+    with artifacts.file_lock((conversation_id, message_id, payload.sandbox_path)):
         try:
             message = db.get_message(message_id)
             conversation = db.get_conversation(conversation_id)
@@ -411,18 +1280,27 @@ def recover_message_file(conversation_id: str, message_id: str, payload: FileRec
             raise HTTPException(404, "Message not found")
         if not path or path not in artifacts.linked_paths(message["content"]):
             raise HTTPException(400, "The requested sandbox path is not linked in this message")
-        local = db.list_generated_files(conversation_id)
+        local = db.list_generated_files_through(conversation_id, message_id)
         by_id = {f["id"]: f for f in local}
         metadata_files = message.get("metadata", {}).get("generated_files", [])
         candidates = [by_id[f["id"]] for f in metadata_files if f.get("sandbox_path") == path and f.get("id") in by_id]
         if not candidates:
-            candidates = [f for f in local if f.get("sandbox_path") == path]
-        if not candidates:
+            candidates = [f for f in local if f.get('message_id') == message_id and f.get("sandbox_path") == path]
+        if not candidates and sum(Path(p).name == Path(path).name for p in artifacts.linked_paths(message['content'])) == 1:
             # A filename can identify a retained file when its path is absent.
-            candidates = [f for f in local if not f.get("sandbox_path") and f["original_name"] == Path(path).name]
-        candidates = [f for f in candidates if (GENERATED_DIR / f["stored_name"]).is_file()]
-        if len(candidates) == 1:
-            record = {**candidates[0], "sandbox_path": path}
+            candidates = [f for f in local if f.get('message_id') == message_id
+                          and not f.get("sandbox_path") and f["original_name"] == Path(path).name]
+        chosen = artifacts.choose_local(candidates)
+        if chosen:
+            if not artifacts.local_file(GENERATED_DIR, chosen, verify=True):
+                endpoint = config.endpoints.get(chosen.get('source_endpoint_id'))
+                if endpoint is None:
+                    raise HTTPException(409, 'The saved file is missing and its source connection is unavailable.')
+                try:
+                    artifacts.restore_local(endpoint, GENERATED_DIR, chosen, download_generated_file)
+                except Exception as exc:
+                    raise HTTPException(502, f'The saved copy could not be restored: {exc}')
+            record = {**chosen, "sandbox_path": path}
         else:
             endpoint_id = message.get("metadata", {}).get("endpoint_id") or conversation["endpoint_id"]
             endpoint = config.endpoints.get(endpoint_id)
@@ -430,15 +1308,51 @@ def recover_message_file(conversation_id: str, message_id: str, payload: FileRec
                 raise HTTPException(409, "The Azure connection used by this message is no longer configured")
             try:
                 source = artifacts.find_in_history(endpoint, response_ids_for_message(conversation_id, message_id), path,
-                                                   db.list_containers(conversation_id, endpoint.id))
+                    db.list_containers(conversation_id, endpoint.id, before=message['created_at']),
+                    saved_sources=db.list_file_sources(conversation_id, endpoint.id, message_id),
+                    created_before=message['created_at'], refresh_first=True,
+                    load_response=lambda rid: db.get_saved_response(conversation_id, endpoint.id, rid),
+                    save_response=lambda raw: db.remember_response(conversation_id, message_id, endpoint.id, raw))
                 errors = []
                 records = artifacts.retain_sources(endpoint, [source], GENERATED_DIR, conversation_id,
-                                                    download_generated_file, database=db, errors=errors)
+                    download_generated_file, database=db, owner_id=message_id, errors=errors, refresh=False)
                 if not records:
                     raise RuntimeError("Azure located the file but downloading it failed. Try the link again.")
                 record = records[0]
-            except FileNotFoundError as exc:
-                raise HTTPException(410, str(exc))
+            except FileNotFoundError as original_exc:
+                # Azure sometimes keeps the file inside the live Code Interpreter
+                # filesystem without publishing a cfile/container_file_citation.
+                # A user clicking the broken link is explicit permission to make
+                # one small recovery response. Run it synchronously against the
+                # existing container, never through background polling.
+                try:
+                    model_id = message.get('metadata', {}).get('model_id') or conversation.get('model_id')
+                    _, model = get_endpoint_and_model(endpoint_id, model_id)
+                    capture_state = message.get('metadata', {}).get('file_capture') or {}
+                    containers = list(dict.fromkeys(
+                        list(capture_state.get('containers') or []) +
+                        list(db.list_containers(conversation_id, endpoint.id, before=message['created_at']))
+                    ))
+                    if not containers:
+                        raise original_exc
+                    source, export_response = _export_unpublished_sandbox_file(
+                        endpoint, model, containers[-1], path
+                    )
+                    db.remember_file_sources(conversation_id, message_id, endpoint.id, [source])
+                    errors = []
+                    records = artifacts.retain_sources(
+                        endpoint, [source], GENERATED_DIR, conversation_id,
+                        download_generated_file, database=db, owner_id=message_id,
+                        errors=errors, refresh=False
+                    )
+                    if not records:
+                        raise RuntimeError(
+                            'Azure published the recovery file but the app could not save its bytes.'
+                        )
+                    record = records[0]
+                except Exception as export_exc:
+                    logger.warning('Forced sandbox export failed for %s: %s', path, type(export_exc).__name__)
+                    raise HTTPException(410, f'{original_exc} Forced export also failed: {export_exc}')
             except ValueError as exc:
                 raise HTTPException(409, str(exc))
             except Exception as exc:
@@ -446,6 +1360,18 @@ def recover_message_file(conversation_id: str, message_id: str, payload: FileRec
         download = generated_file_metadata(conversation_id, record)
         db.attach_recovered_file(conversation_id, message_id, record, download)
         return download
+
+
+@app.get('/api/conversations/{conversation_id}/messages/{message_id}/files/status')
+def message_file_status(conversation_id: str, message_id: str):
+    try:
+        message = db.get_message(message_id)
+    except KeyError:
+        raise HTTPException(404, 'Message not found.')
+    if message['conversation_id'] != conversation_id or message['role'] != 'assistant':
+        raise HTTPException(404, 'Message not found.')
+    return {**file_status.snapshot(db, GENERATED_DIR, message),
+            'file_capture': public_file_capture(message['metadata'].get('file_capture'))}
 
 
 def remove_generated_file_bytes(files: list[dict[str, Any]]) -> None:
@@ -777,9 +1703,28 @@ def get_conversation(conversation_id: str) -> dict[str, Any]:
         except KeyError:
             project = None
 
+    messages = db.list_messages(conversation_id)
+    for message in messages:
+        metadata = message['metadata']
+        if message['role'] != 'assistant' or metadata.get('file_capture'):
+            continue
+        paths = artifacts.linked_paths(message['content'])
+        if not (paths - {f.get('sandbox_path') for f in metadata.get('generated_files', [])}
+                or metadata.get('workspace_sources')):
+            continue
+        endpoint = config.endpoints.get(metadata.get('endpoint_id') or conversation['endpoint_id'])
+        if endpoint is None:
+            continue
+        rid = metadata.get('response_id')
+        response = db.get_saved_response(conversation_id, endpoint.id, rid) if rid else None
+        plan = file_capture_plan(conversation_id, message['id'], endpoint,
+            response or {'id': rid}, message['content'], metadata.get('generated_files', []), [])
+        if plan:
+            metadata['file_capture'] = db.update_file_capture(message['id'], plan)
+            start_file_archive(message)
     return {
         **conversation,
-        "messages": db.list_messages(conversation_id),
+        "messages": messages,
         "attachments": db.list_attachments(conversation_id),
         "generation": active_generation_snapshot(conversation_id),
         "project": project,
@@ -910,22 +1855,16 @@ def branch_conversation(
 
         for source_file in db.list_message_generated_files(message["id"]):
             source_path = GENERATED_DIR / source_file["stored_name"]
-            if not source_path.exists():
-                logger.warning(
-                    "Could not copy missing retained file %s while branching",
-                    source_file["id"],
-                )
-                continue
-
             copied_id = str(uuid.uuid4())
             original_name = sanitize_filename(source_file["original_name"])
             copied_stored_name = str(
-                Path(branch["id"]) / f"{copied_id}_{original_name}"
+                Path(branch["id"]) / f"{copied_id}{Path(original_name).suffix[:16]}"
             )
             destination = GENERATED_DIR / copied_stored_name
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source_path, destination)
-            copied_paths.append(destination)
+            if artifacts.local_file(GENERATED_DIR, source_file, verify=True):
+                shutil.copy2(source_path, destination)
+                copied_paths.append(destination)
             copied_downloads[source_file["id"]] = {**source_file, "id": copied_id, "stored_name": copied_stored_name}
             copied_generated_files.append(
                 {
@@ -937,16 +1876,23 @@ def branch_conversation(
                 }
             )
 
-        references = {row["id"]: row for row in copied_generated_files}
+        references = {} if source_downloads else {row['id']: row for row in current_versions(copied_generated_files)}
+        kinds = {}
         for source_id in source_downloads:
             if source_id in copied_downloads:
                 row = copied_downloads[source_id]
                 references[row["id"]] = row
+                kinds[row['id']] = source_downloads[source_id].get('kind', 'output')
         if references:
-            metadata["generated_files"] = [generated_file_metadata(branch["id"], row) for row in references.values()]
+            metadata["generated_files"] = [{**generated_file_metadata(branch["id"], row),
+                'kind': kinds.get(row['id'], 'workspace')} for row in references.values()]
+        if metadata.get('workspace_sources'):
+            metadata['workspace_sources'] = [{**item,
+                'url': f"/api/conversations/{branch['id']}/file-sources/{item['id']}/download"}
+                for item in metadata['workspace_sources']]
 
         try:
-            db.add_message(
+            copied_message = db.add_message(
                 branch["id"],
                 message["role"],
                 message["content"],
@@ -954,6 +1900,7 @@ def branch_conversation(
                 created_at=message["created_at"],
                 generated_files=copied_generated_files,
             )
+            db.copy_file_recovery(message['id'], branch['id'], copied_message['id'])
         except Exception:
             for copied_path in copied_paths:
                 copied_path.unlink(missing_ok=True)
@@ -1069,9 +2016,11 @@ def _finish_cancelled_generation(
 ) -> None:
     duration_seconds = round(time.monotonic() - started_monotonic, 1)
     assistant_message = None
-    records = db.list_message_generated_files(job.user_message["id"])
-    if assistant_text.strip() or reasoning_summary or records:
-        assistant_message = db.add_message(
+    linked = artifacts.linked_paths(assistant_text)
+    records = [row for row in db.list_message_generated_files(job.user_message["id"])
+               if row.get('sandbox_path') in linked]
+    pending = pending_file_sources(job.conversation_id, job.user_message['id'], paths=linked)
+    assistant_message = db.add_message(
             job.conversation_id,
             "assistant",
             assistant_text or "Generation stopped. Saved work is available below.",
@@ -1084,12 +2033,16 @@ def _finish_cancelled_generation(
                 "web_search_enabled": payload.use_web_search,
                 "research_depth": payload.research_depth,
                 "stopped": True,
-                "generated_files": [generated_file_metadata(job.conversation_id, f) for f in records],
+                'workspace_sources': pending,
+                'file_capture': file_capture_plan(job.conversation_id, job.user_message['id'],
+                    endpoint, None, assistant_text, [], []),
+                "generated_files": [{**generated_file_metadata(job.conversation_id, f), 'kind': 'workspace'} for f in records],
                 "diagnostics_url": f"/api/generations/{job.id}/diagnostics",
             },
             generated_files=records,
             message_id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"foundry-chat/{job.id}")),
-        )
+    )
+    start_file_archive(assistant_message)
 
     db.clear_response_link(job.conversation_id)
     completed_at = time.time()
@@ -1131,6 +2084,8 @@ def _run_generation_job(
     activities: list[str] = list(job.activities)
     final_response: Any | None = None
     completed_output_items: list[dict[str, Any]] = []
+    polled_item_ids = set()
+    link_scan_tail = ""
     provider_stream: Any | None = None
     diagnostics: dict[str, Any] = {
         "generation_id": job.id,
@@ -1143,14 +2098,42 @@ def _run_generation_job(
         "max_output_tokens": payload.max_output_tokens,
         "code_interpreter": payload.use_code_interpreter,
         "web_search": payload.use_web_search,
+        "phase": "preparing_files", "response_create_started": False,
+        "file_transfers": [],
     }
     if resume_state:
         diagnostics.update(resume_state.get("diagnostics", {}))
         started_at = diagnostics.get("started_at", started_at)
         started_monotonic -= max(0, time.time() - started_at)
+    explicit_container_id = diagnostics.get("code_interpreter_container_id") if resume_state else None
+    file_baseline_ids = list(diagnostics.get("file_export_preflight", {}).get("baseline_file_ids", [])) if resume_state else []
     file_errors = []
-    capture_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="file-capture")
-    capture_futures = {}
+    live_file_versions = {}
+    archive_member_counts: list[tuple[str, int]] = []
+
+    def capture_live_files(item):
+        retained = capture_code_files(
+            endpoint, item, job.conversation_id, job.user_message['id'], file_errors,
+            cancelled=lambda: job.cancel_event.is_set() or _shutting_down.is_set(),
+            on_progress=(lambda current, total: job.publish({'type': 'status',
+                'label': f'Saving generated files ({current} of {total})'})) if item.get('capture_final') else None
+        )
+        for row in retained or []:
+            try:
+                metadata = generated_file_metadata(job.conversation_id, row)
+                key = metadata.get('id') or metadata.get('url')
+                version = (metadata.get('sandbox_path'), metadata.get('filename'),
+                           metadata.get('size_bytes'), metadata.get('url'))
+                if live_file_versions.get(key) == version:
+                    continue
+                live_file_versions[key] = version
+                job.publish({'type': 'file_available', 'file': metadata})
+            except Exception:
+                logger.warning("Could not publish live generated file for generation %s",
+                               job.id, exc_info=True)
+        return retained
+
+    capture = LiveFileCapture(capture_live_files)
     diagnostics_lock = threading.RLock()
 
     def save_diagnostics(update: dict[str, Any]) -> None:
@@ -1164,6 +2147,278 @@ def _run_generation_job(
 
     diagnostics_url = f"/api/generations/{job.id}/diagnostics"
 
+    def final_files(snapshot):
+        status = field(snapshot, 'status')
+        began = time.time()
+        terminal = status in {'completed', 'failed', 'cancelled', 'incomplete'}
+        update = {'phase': 'saving_files', 'file_finalization_started_at': began}
+        if terminal:
+            update.update(provider_terminal_at=diagnostics.get('provider_terminal_at') or began,
+                          terminal_response=response_details(snapshot))
+        save_diagnostics(update)
+        label = 'Azure response failed; saving available files' if status == 'failed' else 'Saving response and files'
+        job.publish({'type': 'status', 'label': label})
+        # Stop the periodic sweep before finalizing ownership. It must never
+        # continue writing to the user message after the assistant is saved.
+        capture.close(finish=False)
+        raw = dict(artifacts.raw(snapshot)) if snapshot is not None else {}
+        raw['output'] = completed_output_items + raw.get('output', [])
+
+        # Azure background streaming can finish before the terminal SSE object
+        # contains the final container_file_citation annotation. The stream loop
+        # checkpoints separate annotation events synchronously, and a completed
+        # response can also be GET-retrieved without creating new model work.
+        # Merge both sources before trying to retain files so a real cfile ID is
+        # never lost merely because it arrived outside the terminal event.
+        response_id = field(snapshot, 'id')
+        refresh_diag = None
+        if status == 'completed' and response_id and (payload.use_code_interpreter or explicit_container_id):
+            try:
+                with make_client(endpoint).with_options(timeout=file_reads.timeout(15.0), max_retries=0) as client:
+                    refreshed = artifacts.raw(client.responses.retrieve(response_id))
+                if refreshed:
+                    db.remember_response(job.conversation_id, job.user_message['id'], endpoint.id, refreshed)
+                    refresh_diag = {'status': 'passed',
+                                    'item_count': len(refreshed.get('output', [])),
+                                    'citation_count': len(artifacts.references(refreshed)[1])}
+            except Exception as exc:
+                # The saved stream checkpoints below are still authoritative and
+                # file archiving can retry GETs later. A metadata refresh failure
+                # must never turn a completed answer into a failed generation.
+                refresh_diag = {'status': 'failed', 'error': type(exc).__name__}
+            save_diagnostics({'file_metadata_refresh': refresh_diag})
+
+        if response_id:
+            saved = db.get_saved_response(job.conversation_id, endpoint.id, response_id)
+            if saved:
+                raw['output'] = list(saved.get('output', [])) + raw.get('output', [])
+                for key in ('previous_response_id', 'model', 'usage'):
+                    if raw.get(key) is None and saved.get(key) is not None:
+                        raw[key] = saved[key]
+        # Every provider-terminal response gets one authoritative capture pass.
+        # In particular, a failed long-running Azure response can still leave a
+        # live Code Interpreter container containing checkpoints. Waiting until
+        # a later click risks crossing the container idle-expiry window.
+        raw['capture_final'] = terminal
+        salvage_status = status in {'completed', 'failed', 'incomplete'}
+        records, downloads = [], []
+        with file_reads.read_budget(20, cancelled=lambda: job.cancel_event.is_set() or _shutting_down.is_set()):
+            capture_code_files(endpoint, raw, job.conversation_id, job.user_message['id'], file_errors)
+            records, downloads = persist_generated_files(endpoint, raw, job.conversation_id,
+                owner_id=job.user_message['id'], errors=file_errors, refresh=False)
+
+        # If Azure left a linked file in the live sandbox but never published a
+        # cfile/container_file_citation, do one small synchronous sidecar export.
+        # The main generation remains durable/background; only this file handoff
+        # uses the normal non-background Responses path.
+        linked_paths = artifacts.references(raw)[2]
+        resolved_paths = {row.get('sandbox_path') for row in records if row.get('sandbox_path')}
+        unresolved_paths = sorted(linked_paths - resolved_paths)
+        containers = artifacts.references(raw)[0]
+        if explicit_container_id and explicit_container_id not in containers:
+            containers.append(explicit_container_id)
+        export_attempts = []
+
+        # A missing citation can still correspond to a provider-renamed cfile.
+        # Because preflight created the container before the expensive response,
+        # baseline IDs let us inspect only files created by this response. Limit
+        # the rescue set to root-level assistant files with the requested suffix,
+        # so we never repeat the old behavior of archiving an entire workspace.
+        if salvage_status and unresolved_paths and containers and file_baseline_ids:
+            extensions = {Path(path).suffix for path in unresolved_paths}
+            candidates, candidate_errors = _recent_root_output_candidates(
+                endpoint, containers[-1], file_baseline_ids, started_at, extensions
+            )
+            candidate_diag = [{
+                'file_id': row.get('file_id'), 'path': row.get('sandbox_path'),
+                'bytes': row.get('expected_bytes'), 'created_at': row.get('created_at')
+            } for row in candidates]
+            if candidate_diag or candidate_errors:
+                save_diagnostics({
+                    'file_delta_candidates': candidate_diag,
+                    'file_delta_candidate_errors': [type(exc).__name__ for exc in candidate_errors],
+                })
+
+            remaining = list(unresolved_paths)
+            used = set()
+            # First map explicit Azure renames such as assistant-<id>-report.zip.
+            for path in list(remaining):
+                logical = Path(path).name
+                suffix_matches = [row for row in candidates
+                                  if Path(row.get('sandbox_path') or '').name.endswith('-' + logical)]
+                if len(suffix_matches) == 1:
+                    source = dict(suffix_matches[0])
+                    used.add(source['file_id'])
+                    source['sandbox_path'] = path
+                    source['filename'] = logical
+                    rescued = artifacts.retain_sources(
+                        endpoint, [source], GENERATED_DIR, job.conversation_id,
+                        download_generated_file, database=db, owner_id=job.user_message['id'],
+                        errors=file_errors, refresh=False
+                    )
+                    records.extend(rescued)
+                    downloads.extend(generated_file_metadata(job.conversation_id, row) for row in rescued)
+                    if rescued:
+                        remaining.remove(path)
+
+            # If one logical output and one new root-level file of its extension
+            # remain, use that unique delta. Record the heuristic in diagnostics.
+            if len(remaining) == 1:
+                path = remaining[0]
+                same_ext = [row for row in candidates if row.get('file_id') not in used
+                            and Path(row.get('sandbox_path') or '').suffix.lower() == Path(path).suffix.lower()]
+                if len(same_ext) == 1:
+                    source = dict(same_ext[0])
+                    used.add(source['file_id'])
+                    source['provider_sandbox_path'] = source.get('sandbox_path')
+                    source['sandbox_path'] = path
+                    source['filename'] = Path(path).name
+                    rescued = artifacts.retain_sources(
+                        endpoint, [source], GENERATED_DIR, job.conversation_id,
+                        download_generated_file, database=db, owner_id=job.user_message['id'],
+                        errors=file_errors, refresh=False
+                    )
+                    records.extend(rescued)
+                    downloads.extend(generated_file_metadata(job.conversation_id, row) for row in rescued)
+                    if rescued:
+                        save_diagnostics({'file_delta_match': {
+                            'status': 'saved', 'method': 'unique_root_extension',
+                            'logical_path': path, 'provider_path': same_ext[0].get('sandbox_path'),
+                            'file_id': same_ext[0].get('file_id'),
+                        }})
+                        remaining.remove(path)
+
+            # Ambiguous new root files are still worth preserving locally under
+            # their provider names. They are surfaced as recovery candidates but
+            # are never falsely relabeled as the requested logical file.
+            ambiguous = [row for row in candidates if row.get('file_id') not in used]
+            if remaining and 1 < len(ambiguous) <= 8:
+                saved_candidates = artifacts.retain_sources(
+                    endpoint, ambiguous, GENERATED_DIR, job.conversation_id,
+                    download_generated_file, database=db, owner_id=job.user_message['id'],
+                    errors=file_errors, refresh=False
+                )
+                records.extend(saved_candidates)
+                for row in saved_candidates:
+                    meta = generated_file_metadata(job.conversation_id, row)
+                    meta['kind'] = 'recovery_candidate'
+                    downloads.append(meta)
+
+            unresolved_paths = remaining
+
+        # If the completed answer promised paths that never materialized, give
+        # the same stored response one bounded chance to finish only file
+        # delivery while its Code Interpreter container is still alive. This
+        # fixes the important case where the model completed the substantive
+        # work but named a final ZIP/checkpoint before actually writing it.
+        repair_attempt = None
+        if (status == 'completed' and unresolved_paths and containers
+                and field(snapshot, 'id')):
+            repair_attempt = {
+                'status': 'started',
+                'container_id': containers[-1],
+                'requested_count': len(unresolved_paths),
+                'paths': list(unresolved_paths),
+            }
+            job.publish({'type': 'status', 'label': 'Repairing missing downloadable files'})
+            try:
+                with file_reads.read_budget(330, cancelled=lambda: job.cancel_event.is_set() or _shutting_down.is_set()):
+                    repair_raw, repair_sources = _repair_missing_sandbox_files(
+                        endpoint, model, containers[-1], field(snapshot, 'id'), unresolved_paths
+                    )
+                    repair_response_id = field(repair_raw, 'id')
+                    if repair_response_id:
+                        db.remember_response(
+                            job.conversation_id, job.user_message['id'], endpoint.id, repair_raw
+                        )
+                    repair_containers, repair_citations, _ = artifacts.references(repair_raw)
+                    db.remember_containers(job.conversation_id, endpoint.id, repair_containers)
+                    if repair_citations or repair_sources:
+                        db.remember_file_sources(
+                            job.conversation_id, job.user_message['id'], endpoint.id,
+                            list({
+                                (row.get('container_id'), row.get('file_id')): row
+                                for row in [*repair_citations, *repair_sources]
+                                if row.get('file_id')
+                            }.values())
+                        )
+                    repaired = artifacts.retain_sources(
+                        endpoint, repair_sources, GENERATED_DIR, job.conversation_id,
+                        download_generated_file, database=db, owner_id=job.user_message['id'],
+                        errors=file_errors, refresh=False
+                    )
+                    records.extend(repaired)
+                    downloads.extend(generated_file_metadata(job.conversation_id, row) for row in repaired)
+                repaired_paths = {row.get('sandbox_path') for row in repaired if row.get('sandbox_path')}
+                unresolved_paths = [path for path in unresolved_paths if path not in repaired_paths]
+                repair_attempt.update(
+                    status='saved' if not unresolved_paths else 'partial',
+                    response_id=repair_response_id,
+                    saved_count=len(repaired_paths),
+                    unresolved_count=len(unresolved_paths),
+                )
+            except Exception as exc:
+                # This is an internal recovery attempt. The ordinary export and
+                # archive paths below remain authoritative for user-visible file
+                # errors, so a failed repair must not create a false warning when
+                # a later fallback saves the file successfully.
+                repair_attempt.update(status='failed', error=type(exc).__name__, message=str(exc))
+            save_diagnostics({'file_delivery_repair': repair_attempt})
+
+        # A failed/incomplete provider response is exactly when this fallback is
+        # most valuable. Run it synchronously during terminal finalization while
+        # the container is still warm, rather than deferring the attempt until a
+        # user clicks the link after the container may have expired.
+        if salvage_status and unresolved_paths and containers:
+            with file_reads.read_budget(210, cancelled=lambda: job.cancel_event.is_set() or _shutting_down.is_set()):
+                for path in unresolved_paths:
+                    attempt = {'path': path, 'container_id': containers[-1]}
+                    try:
+                        source, export_response = _export_unpublished_sandbox_file(
+                            endpoint, model, containers[-1], path
+                        )
+                        db.remember_file_sources(
+                            job.conversation_id, job.user_message['id'], endpoint.id, [source]
+                        )
+                        exported = artifacts.retain_sources(
+                            endpoint, [source], GENERATED_DIR, job.conversation_id,
+                            download_generated_file, database=db, owner_id=job.user_message['id'],
+                            errors=file_errors, refresh=False
+                        )
+                        if not exported:
+                            raise RuntimeError('The exported provider file could not be saved locally.')
+                        records.extend(exported)
+                        downloads.extend(generated_file_metadata(job.conversation_id, row) for row in exported)
+                        attempt.update(status='saved', response_id=field(export_response, 'id'),
+                                       file_id=source.get('file_id'))
+                    except Exception as exc:
+                        attempt.update(status='failed', error=type(exc).__name__)
+                        file_errors.append({'filename': path, 'operation': 'forced non-background export',
+                                            'error': str(exc)})
+                    export_attempts.append(attempt)
+        if export_attempts:
+            save_diagnostics({'file_export_recovery': export_attempts})
+
+        inputs = InputFileIndex([UPLOAD_DIR / row['stored_name'] for row in attachments + project_files])
+        records, downloads = finish_file_capture(job, records, downloads, file_errors,
+                                                input_index=inputs, linked=artifacts.references(raw)[2])
+        save_diagnostics({'file_finalization_seconds': round(time.time() - began, 1),
+                          'saved_file_count': len(downloads)})
+        return records, downloads
+
+    def upload_progress(update):
+        rows = diagnostics.setdefault("file_transfers", [])
+        rows.append({"at": time.time(), **update})
+        save_diagnostics({"phase": "preparing_files", "file_transfers": rows[-200:],
+                          "active_transfer": update})
+        if update.get("parts"):
+            label = f"Uploading files: part {update['part']} of {update['parts']}"
+            if update.get("status") == "retrying":
+                label = "Retrying file transfer"
+            elif update.get("status") == "cached":
+                label = f"Reusing uploaded part {update['part']} of {update['parts']}"
+            job.publish({"type": "status", "label": label})
+
     def activity(label: str) -> None:
         if label in activities:
             return
@@ -1172,6 +2427,11 @@ def _run_generation_job(
 
     try:
         save_diagnostics({"app_status": "running"})
+        previous = conversation.get('previous_response_id')
+        if previous:
+            saved = db.get_saved_response(job.conversation_id, endpoint.id, previous)
+            if saved:
+                capture.observe(saved)
         db.update_generation_job(
             job.id,
             status="running",
@@ -1212,29 +2472,49 @@ def _run_generation_job(
             )
 
         if resume_state:
+            save_diagnostics({'active_transfer': None})
             provider_stream = ResumableResponseStream.resume_existing(
                 make_client(endpoint), resume_state["diagnostics"]["response_id"],
                 on_diagnostics=save_diagnostics, diagnostics=resume_state.get("diagnostics"),
             )
         else:
+            sandbox = _select_code_container(conversation, endpoint, model, payload)
+            explicit_container_id = sandbox.get("container_id")
+            sandbox_restarted = bool(sandbox.get("fresh") and conversation.get("previous_response_id"))
+            if sandbox_restarted:
+                attachments = _historical_attachments(job.conversation_id)
+            save_diagnostics({
+                "code_interpreter_sandbox": sandbox,
+                "code_interpreter_memory_limit": payload.code_interpreter_memory_limit,
+            })
             provider_file_ids, named_provider_files = prepare_provider_files(
                 endpoint,
                 attachments,
                 project_files,
                 retained_generated_files,
+                on_progress=upload_progress, cancel_event=job.cancel_event,
             )
+            archive_member_counts = _large_archive_member_counts(attachments + project_files)
             save_diagnostics({
+                'active_transfer': None,
                 "code_interpreter": payload.use_code_interpreter or bool(provider_file_ids),
                 "files": {
                     "source_count": len(attachments) + len(project_files) + len(retained_generated_files),
-                    "provider_count": len(provider_file_ids),
+                    "provider_count": len(set(fid for token in provider_file_ids
+                        for fid in ((_decode_sharded_file(token) or {}).get("file_ids") or [token]))),
                     "bundles": sum(bool(row.get("bundle_count")) for row, _ in named_provider_files),
                 },
+                "archive_member_counts": [
+                    {"filename": name, "members": count}
+                    for name, count in archive_member_counts
+                ],
+                "container_file_guard": {"provider_limit": 1000, "working_ceiling": 700},
             })
             input_payload, previous_response_id = build_input_payload(
                 conversation=conversation,
                 payload=payload,
                 named_provider_files=named_provider_files,
+                allow_previous_response=not sandbox_restarted,
             )
 
             if job.cancel_event.is_set():
@@ -1250,14 +2530,50 @@ def _run_generation_job(
                 )
                 return
 
+            use_ci = payload.use_code_interpreter or bool(provider_file_ids)
+            if explicit_container_id:
+                file_baseline_ids = _container_file_ids(endpoint, explicit_container_id)
+                save_diagnostics({
+                    "code_interpreter_container_id": explicit_container_id,
+                    "file_baseline_count": len(file_baseline_ids),
+                })
+            elif _needs_file_export_preflight(payload, use_ci) or payload.fresh_code_interpreter:
+                db.update_generation_job(job.id, status_label="Testing file downloads")
+                job.publish({"type": "status", "label": "Testing Code Interpreter file downloads before long inference"})
+                save_diagnostics({"phase": "file_export_preflight"})
+                try:
+                    preflight = _preflight_code_interpreter_container(
+                        endpoint, model, provider_file_ids, job.id,
+                        payload.code_interpreter_memory_limit,
+                    )
+                except Exception as exc:
+                    save_diagnostics({
+                        "file_export_preflight": {"status": "failed", "error": str(exc)},
+                        "phase": "preflight_failed",
+                    })
+                    raise RuntimeError(
+                        f"Code Interpreter file-download preflight failed before the main inference was submitted: {exc}"
+                    ) from exc
+                explicit_container_id = preflight["container_id"]
+                file_baseline_ids = list(preflight.get("baseline_file_ids", []))
+                db.remember_containers(job.conversation_id, endpoint.id, [explicit_container_id])
+                save_diagnostics({
+                    "file_export_preflight": preflight,
+                    "code_interpreter_container_id": explicit_container_id,
+                })
+
             db.update_generation_job(job.id, status_label="Thinking")
             job.publish({"type": "status", "label": "Thinking"})
+            save_diagnostics({"phase": "preparing_request"})
 
             provider_stream = stream_response(
                 endpoint=endpoint,
                 model=model,
                 input_payload=input_payload,
-                instructions=combined_instructions(conversation, payload),
+                instructions=combined_instructions(
+                    conversation, payload, sandbox_restarted=sandbox_restarted,
+                    archive_member_counts=archive_member_counts,
+                ),
                 reasoning_effort=payload.reasoning_effort,
                 verbosity=payload.verbosity,
                 max_output_tokens=payload.max_output_tokens,
@@ -1271,6 +2587,8 @@ def _run_generation_job(
                 web_blocked_domains=payload.web_blocked_domains,
                 previous_response_id=previous_response_id,
                 on_diagnostics=save_diagnostics,
+                container_id=explicit_container_id,
+                code_interpreter_memory_limit=payload.code_interpreter_memory_limit,
             )
         job.provider_stream = provider_stream
         job.set_cancel_callback(
@@ -1285,15 +2603,41 @@ def _run_generation_job(
 
             event_type = str(getattr(event, "type", ""))
 
-            if event_type == "app.snapshot":
+            for value in (field(event, 'response'), field(event, 'item'), field(event, 'annotation')):
+                if value is not None:
+                    raw_value = artifacts.raw(value)
+                    response_id = field(field(event, 'response'), 'id') or diagnostics.get('response_id')
+                    if response_id:
+                        saved_output = raw_value if value is field(event, 'response') else {'output': [raw_value]}
+                        db.remember_response(job.conversation_id, job.user_message['id'], endpoint.id,
+                                             {**saved_output, 'id': response_id})
+                    containers, citations, _ = artifacts.references(raw_value)
+                    db.remember_containers(job.conversation_id, endpoint.id, containers)
+                    if citations:
+                        db.remember_file_sources(job.conversation_id, job.user_message['id'], endpoint.id, citations)
+                    terminal = event_type in {'response.completed', 'response.failed', 'response.incomplete', 'response.cancelled'}
+                    if not terminal or any(i.get('type') == 'code_interpreter_call' for i in raw_value.get('output', [])):
+                        capture.observe(raw_value, completed=event_type == 'response.output_item.done')
+
+            if event_type in {"app.snapshot", "app.status"}:
                 saved = getattr(event, "response", None)
                 text = field(saved, "output_text", "") or ""
                 if text and text != assistant_text:
                     assistant_text = text
                     job.publish({"type": "output_snapshot", "text": text})
-                continue
-
-            if event_type == "app.status":
+                raw = saved.model_dump() if saved is not None else {}
+                summary = []
+                for item in raw.get("output", []):
+                    if item.get("type") == "reasoning":
+                        summary.extend(part.get("text", "") for part in item.get("summary", []))
+                    identity = item.get("id")
+                    if (item.get("type") == "code_interpreter_call" and item.get("status") == "completed"
+                            and identity and identity not in polled_item_ids):
+                        polled_item_ids.add(identity)
+                        completed_output_items.append(item)
+                if summary and "\n".join(summary) != reasoning_summary:
+                    reasoning_summary = "\n".join(summary)
+                    job.publish({"type": "reasoning_done", "text": reasoning_summary})
                 label = str(getattr(event, "label", "Checking Azure response"))
                 job.publish({"type": "status", "label": label})
                 continue
@@ -1350,15 +2694,6 @@ def _run_generation_job(
                     item_raw = {}
                 if item_raw:
                     completed_output_items.append(item_raw)
-                    containers = artifacts.references(item_raw)[0]
-                    db.remember_containers(job.conversation_id, endpoint.id, containers)
-                    if item_raw.get("type") == "code_interpreter_call":
-                        container_key = tuple(containers)
-                        pending = capture_futures.get(container_key)
-                        if pending is None or pending.done():
-                            capture_futures[container_key] = capture_pool.submit(
-                                capture_code_files, endpoint, item_raw,
-                                job.conversation_id, job.user_message["id"], file_errors)
                 if item_raw.get("type") == "web_search_call":
                     action = item_raw.get("action") or {}
                     action_type = action.get("type")
@@ -1375,6 +2710,12 @@ def _run_generation_job(
                 if delta:
                     assistant_text += delta
                     job.publish({"type": "output_delta", "delta": delta})
+                    link_scan_tail = (link_scan_tail + delta)[-8192:]
+                    linked_now = artifacts.linked_paths(link_scan_tail)
+                    if linked_now:
+                        capture.observe({"output": [{"type": "output_text", "text": "\n".join(
+                            f"[file](<sandbox:{path}>)" for path in sorted(linked_now)
+                        )}]})
                 continue
 
             if event_type in {"response.completed", "response.failed", "response.incomplete", "response.cancelled"}:
@@ -1384,8 +2725,8 @@ def _run_generation_job(
             if event_type == "error":
                 raise RuntimeError(stream_event_error(event))
 
-        capture_pool.shutdown(wait=True)
         if job.cancel_event.is_set():
+            capture.close(finish=False)
             _finish_cancelled_generation(
                 job=job,
                 endpoint=endpoint,
@@ -1409,16 +2750,16 @@ def _run_generation_job(
         # stream. Its output is authoritative, including any continuations.
         assistant_text = getattr(final_response, "output_text", None) or assistant_text
         provider_status = field(final_response, "status", "completed")
-        save_diagnostics({"terminal_response": response_details(final_response)})
+        save_diagnostics({"terminal_response": response_details(final_response),
+                          'provider_terminal_at': diagnostics.get('provider_terminal_at') or time.time()})
         if provider_status != "completed":
             raise RuntimeError(failure_message(final_response))
         if not assistant_text:
             assistant_text = "(The model returned no text.)"
 
-        retained_records, downloads = persist_generated_files(
-            endpoint, final_response, job.conversation_id, owner_id=job.user_message["id"], errors=file_errors
-        )
-        retained_records, downloads = finish_file_capture(job, retained_records, downloads)
+        retained_records, downloads = final_files(final_response)
+        if job.cancel_event.is_set() or _shutting_down.is_set():
+            raise InterruptedError('File saving interrupted')
         web_research = extract_web_research(final_response)
         for label in web_activity_labels(web_research):
             if label not in activities:
@@ -1436,7 +2777,12 @@ def _run_generation_job(
                     "model_id": model.id,
                     "response_id": response_id,
                     "generated_files": downloads,
+                    'workspace_sources': pending_file_sources(
+                        job.conversation_id, job.user_message['id'],
+                        paths=artifacts.references(final_response)[2] | artifacts.linked_paths(assistant_text)),
                     "file_errors": file_errors,
+                    'file_capture': file_capture_plan(job.conversation_id, job.user_message['id'],
+                        endpoint, final_response, assistant_text, downloads, file_errors),
                     "reasoning_summary": reasoning_summary,
                     "activities": activities,
                     "duration_seconds": duration_seconds,
@@ -1471,6 +2817,7 @@ def _run_generation_job(
             status_label="Completed",
             completed_at=completed_at,
         )
+        start_file_archive(assistant_message)
         job.publish(
             {
                 "type": "done",
@@ -1485,8 +2832,8 @@ def _run_generation_job(
     except Exception as exc:
         if _shutting_down.is_set():
             return
-        capture_pool.shutdown(wait=True)
         if job.cancel_event.is_set():
+            capture.close(finish=False)
             try:
                 _finish_cancelled_generation(
                     job=job,
@@ -1514,24 +2861,29 @@ def _run_generation_job(
         save_diagnostics({
             "app_status": "failed", "completed_at": time.time(),
             "failure": failure,
-            "terminal_response": response_details(snapshot) if snapshot is not None else None,
+            "terminal_response": response_details(snapshot) if provider_status in {"failed", "completed", "incomplete", "cancelled"} else None,
         })
-        logger.error("Generation %s failed, response=%s status=%s code=%s request=%s",
-                     job.id, diagnostics.get("response_id"), provider_status,
-                     failure.get("code"), failure.get("request_id"))
+        logger.exception("Generation %s failed, response=%s status=%s code=%s request=%s",
+                         job.id, diagnostics.get("response_id"), provider_status,
+                         failure.get("code"), failure.get("request_id"))
         retained_records, downloads = [], []
         if snapshot is not None or completed_output_items:
             try:
-                final_output = snapshot.model_dump().get("output", []) if snapshot is not None else []
-                file_snapshot = SimpleNamespace(model_dump=lambda: {"output": completed_output_items + final_output})
-                retained_records, downloads = persist_generated_files(endpoint, file_snapshot, job.conversation_id, owner_id=job.user_message["id"], errors=file_errors)
+                retained_records, downloads = final_files(snapshot)
             except Exception as file_exc:
                 save_diagnostics({"file_retention_error": error_details(file_exc)})
 
-        retained_records, downloads = finish_file_capture(job, retained_records, downloads)
+        capture.close(finish=False)
+        retained_records, downloads = finish_file_capture(job, retained_records, downloads, file_errors)
         notice = f"Request failed: {exc}"
+        submitted = diagnostics.get("response_create_started") or any(
+            row.get("operation", "").startswith("create") for row in diagnostics.get("requests", []))
         if provider_status == "incomplete":
             notice = failure_message(snapshot)
+        elif provider_stream is None and not submitted:
+            notice = (f"File preparation failed: {exc}" if diagnostics.get("phase") == "preparing_files"
+                      else f"Request preparation failed: {exc}")
+            notice += " No model generation was submitted. Your local files and completed upload parts are saved."
         elif provider_status in {"queued", "in_progress", "unknown"}:
             notice += " The Azure outcome is unconfirmed; a new generation was not submitted automatically."
         response_id = field(snapshot, "id") or diagnostics.get("response_id")
@@ -1546,11 +2898,16 @@ def _run_generation_job(
             {
                 "error": True, "provider_status": provider_status,
                 "file_errors": file_errors,
+                'file_capture': file_capture_plan(job.conversation_id, job.user_message['id'],
+                    endpoint, snapshot, assistant_text, downloads, file_errors),
                 "partial_output": assistant_text,
                 "response_id": response_id,
                 "reasoning_summary": reasoning_summary, "activities": activities,
                 "duration_seconds": round(time.monotonic() - started_monotonic, 1),
                 "generated_files": downloads, "diagnostics_url": diagnostics_url,
+                'workspace_sources': pending_file_sources(
+                    job.conversation_id, job.user_message['id'],
+                    paths=artifacts.references(snapshot or {})[2] | artifacts.linked_paths(assistant_text)),
                 "usage": diagnostics.get("usage"),
             },
             generated_files=retained_records,
@@ -1562,6 +2919,7 @@ def _run_generation_job(
         else:
             db.clear_response_link(job.conversation_id)
         completed_at = time.time()
+        save_diagnostics({'completed_at': completed_at})
         db.update_generation_job(
             job.id,
             assistant_message_id=error_message["id"],
@@ -1570,6 +2928,7 @@ def _run_generation_job(
             error=str(exc),
             completed_at=completed_at,
         )
+        start_file_archive(error_message)
         job.publish(
             {
                 "type": "error",
@@ -1579,7 +2938,7 @@ def _run_generation_job(
             }
         )
     finally:
-        capture_pool.shutdown(wait=True)
+        capture.close(finish=False)
         job.checkpoint(force=True)
         if job.cancel_event.is_set():
             save_diagnostics({"app_status": "cancelled", "completed_at": time.time()})
@@ -1622,10 +2981,15 @@ def restore_generations():
             notice = "The application restarted without enough information to reconnect to Azure. No new generation was submitted."
             snapshot = row.get("snapshot", {})
             text = snapshot.get("assistant_text", "")
-            records = db.list_message_generated_files(row["user_message_id"]) if row.get("user_message_id") else []
+            linked = artifacts.linked_paths(text)
+            records = [record for record in (db.list_message_generated_files(row["user_message_id"])
+                       if row.get("user_message_id") else [])
+                       if record.get('sandbox_path') in linked]
             assistant = db.add_message(row["conversation_id"], "assistant", (text + "\n\n" if text else "") + notice,
                 {"error": True, "interrupted": True, "reasoning_summary": snapshot.get("reasoning_summary", ""),
-                 "generated_files": [generated_file_metadata(row["conversation_id"], f) for f in records],
+                 "generated_files": [{**generated_file_metadata(row["conversation_id"], f), 'kind': 'workspace'} for f in records],
+                 'workspace_sources': pending_file_sources(
+                     row['conversation_id'], row.get('user_message_id'), paths=linked),
                  "diagnostics_url": f"/api/generations/{row['id']}/diagnostics"}, generated_files=records)
             db.update_generation_job(row["id"], status="failed", status_label="Interrupted", error=notice,
                                      assistant_message_id=assistant["id"], completed_at=time.time())
@@ -1721,6 +3085,127 @@ def start_message_generation(
     }
 
 
+@app.post("/api/generations/{generation_id}/files/recover")
+def recover_active_generation_file(generation_id: str, payload: FileRecover):
+    """Resolve one linked file while the generation is still running.
+
+    This endpoint never submits model work. It only checks already-published
+    Azure Container Files metadata and, when present, copies the exact bytes to
+    durable local storage. A streamed /mnt/data path is not treated as proof that
+    a file exists.
+    """
+    with _generation_lock:
+        job = _generations.get(generation_id)
+    if job is None:
+        raise HTTPException(status_code=410, detail="This live generation is no longer available")
+    if job.status not in ACTIVE_GENERATION_STATUSES:
+        raise HTTPException(status_code=409, detail="The response has already finished; use the saved-message download link")
+
+    path = artifacts._container_path(payload.sandbox_path)
+    snapshot = job.snapshot()
+    if not path or path not in artifacts.linked_paths(snapshot.get("assistant_text", "")):
+        raise HTTPException(status_code=400, detail="That sandbox path is not linked in the live response")
+
+    conversation_id = job.conversation_id
+    owner_id = job.user_message["id"]
+    with artifacts.file_lock((conversation_id, generation_id, path)):
+        local = [row for row in db.list_generated_files(conversation_id)
+                 if row.get("message_id") == owner_id and row.get("sandbox_path") == path
+                 and artifacts.local_file(GENERATED_DIR, row, verify=True)]
+        chosen = artifacts.choose_local(local)
+        if chosen:
+            metadata = generated_file_metadata(conversation_id, chosen)
+            job.publish({"type": "file_available", "file": metadata})
+            return metadata
+
+        try:
+            row = db.get_generation_job(generation_id)
+        except KeyError:
+            raise HTTPException(status_code=410, detail="This live generation is no longer available")
+        request = row.get("request") or {}
+        endpoint_id = request.get("endpoint_id") or config.default_endpoint
+        endpoint = config.endpoints.get(endpoint_id)
+        if endpoint is None:
+            raise HTTPException(status_code=409, detail="The Azure connection for this generation is unavailable")
+
+        remembered = [entry["source"] for entry in db.file_sources(conversation_id, owner_id=owner_id)
+                      if entry["endpoint_id"] == endpoint.id
+                      and entry["source"].get("sandbox_path") == path
+                      and entry["source"].get("file_id")]
+        sources = _dedupe_sources(remembered)
+        if sources:
+            errors = []
+            records = artifacts.retain_sources(
+                endpoint, sources, GENERATED_DIR, conversation_id,
+                download_generated_file, database=db, owner_id=owner_id,
+                errors=errors, refresh=False
+            )
+            if records:
+                metadata = generated_file_metadata(conversation_id, records[0])
+                job.publish({"type": "file_available", "file": metadata})
+                return metadata
+            # A file_path annotation can be Files-API scoped and still fail to
+            # download on Azure. Do not let that suppress an exact-path lookup
+            # in the active Code Interpreter container.
+            sources = []
+
+        stream = getattr(job, "provider_stream", None)
+        active_container = None
+        if stream is not None:
+            current_container = getattr(stream, "current_container_id", None)
+            if callable(current_container):
+                try:
+                    active_container = current_container()
+                except Exception:
+                    active_container = None
+        containers = []
+        if active_container:
+            containers.append(active_container)
+        containers.extend(db.list_containers(conversation_id, endpoint.id))
+        containers = list(dict.fromkeys(cid for cid in containers if cid))
+
+        listing_errors = []
+        if not sources and containers:
+            with make_client(endpoint).with_options(timeout=file_reads.timeout(20.0), max_retries=0) as client:
+                # Prefer the currently active sandbox. Older continuation
+                # containers can legitimately contain a checkpoint with the same
+                # basename but stale bytes.
+                for container_id in containers:
+                    found = artifacts.list_sources(
+                        client, [container_id], {path}, errors=listing_errors, include_inputs=True
+                    )
+                    if found:
+                        found.sort(key=lambda source: float(source.get("created_at") or 0), reverse=True)
+                        sources = [found[0]]
+                        break
+
+        if not sources:
+            detail = (
+                "Azure has not published this sandbox path as a downloadable file yet. "
+                "The path may exist only in model text or inside the Python filesystem."
+            )
+            if listing_errors:
+                statuses = {getattr(exc, "status_code", None) or
+                            getattr(getattr(exc, "response", None), "status_code", None)
+                            for exc in listing_errors}
+                if statuses & {400, 404, 410}:
+                    detail = "The active Code Interpreter sandbox no longer exposes this file."
+            raise HTTPException(status_code=409, detail=detail)
+
+        errors = []
+        records = artifacts.retain_sources(
+            endpoint, sources, GENERATED_DIR, conversation_id,
+            download_generated_file, database=db, owner_id=owner_id,
+            errors=errors, refresh=False
+        )
+        if not records:
+            raise HTTPException(status_code=502, detail="Azure published the file record, but its bytes could not be saved locally")
+        record = records[0]
+        metadata = generated_file_metadata(conversation_id, record)
+        job.publish({"type": "file_available", "file": metadata})
+        return metadata
+
+
 @app.get("/api/generations/{generation_id}")
 def get_generation(generation_id: str) -> dict[str, Any]:
     with _generation_lock:
@@ -1744,8 +3229,37 @@ def download_generation_diagnostics(generation_id: str) -> Response:
         row = db.get_generation_job(generation_id)
     except KeyError:
         raise HTTPException(status_code=404, detail="Generation not found")
+    diagnostics = dict(row.get('diagnostics', {}))
+    if diagnostics.get('failure'):
+        details = error_details(diagnostics['failure'])
+        if details.get('support_request_id'):
+            diagnostics['failure'] = {**diagnostics['failure'], 'support_request_id': details['support_request_id']}
+    response_id = diagnostics.get('response_id')
+    endpoint_id = diagnostics.get('endpoint_id')
+    if response_id and endpoint_id:
+        saved = db.get_saved_response(row['conversation_id'], endpoint_id, response_id)
+        if saved:
+            # This also works for old jobs. Do not fetch Azure, expose tool code,
+            # or serialize the private response into shareable diagnostics.
+            diagnostics['saved_output_summary'] = response_details(saved)['output_summary']
+    if row.get('assistant_message_id'):
+        try:
+            message = db.get_message(row['assistant_message_id'])
+            metadata = message['metadata']
+            capture = metadata.get('file_capture') or {}
+            diagnostics['file_capture'] = {**public_file_capture(capture),
+                'local_file_count': len(metadata.get('generated_files', [])),
+                'pending_source_count': len(metadata.get('workspace_sources', [])),
+                'errors': [{key: error[key] for key in ('operation', 'http_status') if key in error}
+                           for error in metadata.get('file_errors', [])]}
+            error = capture.get('last_error') or {}
+            diagnostics['file_capture']['last_error'] = {key: error[key]
+                for key in ('type', 'code', 'http_status', 'operation', 'request_id', 'support_request_id') if key in error}
+            diagnostics['file_status'] = file_status.redacted(file_status.snapshot(db, GENERATED_DIR, message))
+        except KeyError:
+            pass
     return Response(
-        content=json.dumps(row.get("diagnostics", {}), indent=2, ensure_ascii=False),
+        content=json.dumps(diagnostics, indent=2, ensure_ascii=False),
         media_type="application/json",
         headers={"Content-Disposition": f'attachment; filename="request-{row["id"]}.json"'},
     )
@@ -1849,9 +3363,15 @@ def retained_generated_file(
     if file_row["conversation_id"] != conversation_id:
         raise HTTPException(status_code=404, detail="Generated file not found")
 
-    path = GENERATED_DIR / file_row["stored_name"]
-    if not path.is_file():
-        raise HTTPException(status_code=404, detail="Retained file is missing")
+    path = artifacts.local_file(GENERATED_DIR, file_row, verify=True)
+    if not path:
+        endpoint = config.endpoints.get(file_row.get('source_endpoint_id'))
+        if endpoint is None:
+            raise HTTPException(404, 'The local file is missing and its source connection is unavailable.')
+        try:
+            path = artifacts.restore_local(endpoint, GENERATED_DIR, file_row, download_generated_file)
+        except Exception as exc:
+            raise HTTPException(502, f'The local copy could not be restored: {exc}')
     return FileResponse(
         path,
         filename=file_row["original_name"],
@@ -1869,6 +3389,10 @@ def generated_file(
     file_id: str,
     filename: str | None = None,
 ) -> Response:
+    for record in db.find_generated_source(endpoint_id, container_id, file_id):
+        path = artifacts.local_file(GENERATED_DIR, record, verify=True)
+        if path:
+            return FileResponse(path, filename=record['original_name'], media_type=record.get('content_type'))
     endpoint = config.endpoints.get(endpoint_id)
     if endpoint is None:
         raise HTTPException(status_code=404, detail="Endpoint not found")

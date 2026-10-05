@@ -227,6 +227,7 @@ def test_web_search_arguments_thorough_with_code_interpreter() -> None:
         "search_context_size": "high",
     }
     assert arguments["include"] == [
+        "code_interpreter_call.outputs",
         "web_search_call.action.sources",
         "web_search_call.results",
     ]

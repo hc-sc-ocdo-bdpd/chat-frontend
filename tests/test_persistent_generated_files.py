@@ -205,7 +205,7 @@ def test_generated_file_is_saved_and_reattached_on_later_turn(
     monkeypatch.setattr(
         main,
         "upload_file",
-        lambda _endpoint, _path, _name: "file-retained-upload",
+        lambda _endpoint, _path, _name, **_kwargs: "file-retained-upload",
     )
 
     client = TestClient(main.app)

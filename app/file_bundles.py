@@ -32,7 +32,7 @@ def _entry(source: SourceFile) -> dict[str, Any]:
         "path": f"files/{source.kind}/{identity}/{name}",
         "name": source.row["original_name"],
         "source": source.kind,
-        "sandbox_path": source.row.get("sandbox_path"),
+        "sandbox_path": source.row.get("sandbox_path") or "",
         "created_at": source.row.get("created_at"),
     }
 
@@ -69,20 +69,22 @@ def _pack(sources: list[SourceFile], max_bytes: int) -> list[SourceFile | list[S
     return result
 
 
-def plan_files(sources: list[SourceFile], *, max_bytes: int | None = None
+def plan_files(sources: list[SourceFile], *, max_bytes: int | None = None, slot_cost=None
                ) -> list[SourceFile | list[SourceFile]]:
     """Keep explicit inputs separate when space permits; never drop files."""
     unique = {(source.kind, source.row["id"]): source for source in sources}
     sources = list(unique.values())
-    if len(sources) <= MAX_CONTAINER_FILES:
+    slot_cost = slot_cost or (lambda item: 1)
+    count = lambda items: sum(slot_cost(item) for item in items)
+    if count(sources) <= MAX_CONTAINER_FILES:
         return sources
     max_bytes = MAX_BUNDLE_BYTES if max_bytes is None else max_bytes
     explicit = [source for source in sources if source.kind != "generated"]
     retained = [source for source in sources if source.kind == "generated"]
     planned = explicit + _pack(retained, max_bytes)
-    if len(planned) > MAX_CONTAINER_FILES:
+    if count(planned) > MAX_CONTAINER_FILES:
         planned = _pack(sources, max_bytes)
-    if len(planned) > MAX_CONTAINER_FILES:
+    if count(planned) > MAX_CONTAINER_FILES:
         raise ValueError(
             "The files still require more than 50 uploads after ZIP bundling. "
             "Use fewer attachments or active project files, or a separate chat. "
@@ -124,7 +126,10 @@ def upload_bundle(endpoint: Any, sources: list[SourceFile], cache_dir: Path,
         archive_path = Path(temporary) / filename
         with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED,
                              allowZip64=True) as archive:
-            archive.writestr("index.json", index)
+            # Stable bytes let a restarted transfer reuse confirmed parts.
+            manifest = zipfile.ZipInfo("index.json", date_time=(1980, 1, 1, 0, 0, 0))
+            manifest.compress_type = zipfile.ZIP_DEFLATED
+            archive.writestr(manifest, index)
             for source, expected_hash in zip(sources, source_hashes):
                 content_hash = hashlib.sha256()
                 with source.path.open("rb") as incoming, archive.open(
@@ -154,7 +159,8 @@ def bundle_prompt(named_files: list[tuple[dict[str, Any], str]]) -> str:
         "Attached file collections are available in Code Interpreter as ZIP archives: "
         + json.dumps(bundles)
         + ". Use Python zipfile to read index.json in each archive. It maps every file's "
-        "archive path to its original name, source, saved time and original sandbox path. "
+        "archive path to its original name, source, saved time and original sandbox path "
+        "(an empty string when unknown). "
         "Read the entries needed for the task directly from the ZIP, or restore their "
         "original directory structure when running code. Files with the same name are "
         "stored separately; use their paths and saved times to select the intended version."

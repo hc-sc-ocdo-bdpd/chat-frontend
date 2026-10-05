@@ -149,6 +149,24 @@ class Database:
                     PRIMARY KEY (conversation_id, endpoint_id, container_id)
                 )
             """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS artifact_sources (
+                    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                    endpoint_id TEXT NOT NULL, container_id TEXT NOT NULL, file_id TEXT NOT NULL,
+                    source_json TEXT NOT NULL, updated_at REAL NOT NULL,
+                    PRIMARY KEY(message_id, endpoint_id, container_id, file_id)
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS saved_responses (
+                    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                    endpoint_id TEXT NOT NULL, response_id TEXT NOT NULL,
+                    response_json TEXT NOT NULL, updated_at REAL NOT NULL,
+                    PRIMARY KEY(conversation_id, endpoint_id, response_id)
+                )
+            """)
 
             if not self._column_exists(connection, "conversations", "project_id"):
                 connection.execute(
@@ -563,6 +581,19 @@ class Database:
         message_id = message_id or str(uuid.uuid4())
         now = created_at if created_at is not None else time.time()
         with self._lock, self._connect() as connection:
+            prior = connection.execute('SELECT metadata_json FROM messages WHERE id=? AND conversation_id=?',
+                                       (message_id, conversation_id)).fetchone()
+            if prior:
+                saved = json.loads(prior[0])
+                metadata = dict(metadata or {})
+                if saved.get('file_capture'):
+                    metadata['file_capture'] = saved['file_capture']
+                files = {f['id']: f for f in metadata.get('generated_files', [])}
+                files.update({f['id']: f for f in saved.get('generated_files', [])})
+                metadata['generated_files'] = list(files.values())
+                recovered = {f.get('source_reference_id') for f in files.values()}
+                metadata['workspace_sources'] = [f for f in metadata.get('workspace_sources', [])
+                                                 if f['id'] not in recovered]
             connection.execute(
                 """
                 INSERT INTO messages (
@@ -631,8 +662,16 @@ class Database:
                 raise KeyError(message_id)
             metadata = json.loads(message["metadata_json"])
             files = metadata.setdefault("generated_files", [])
-            if not any(f.get("id") == file_row["id"] for f in files):
+            matching = next((f for f in files if f.get('id') == file_row['id']), None)
+            if matching is None:
                 files.append(download)
+            else:
+                matching.update(download)
+            metadata['file_errors'] = [error for error in metadata.get('file_errors', [])
+                if error.get('filename') not in {download.get('sandbox_path'), download.get('filename')}]
+            if download.get('source_reference_id'):
+                metadata['workspace_sources'] = [item for item in metadata.get('workspace_sources', [])
+                    if item.get('id') != download['source_reference_id']]
             exists = connection.execute("SELECT id FROM generated_files WHERE id=?", (file_row["id"],)).fetchone()
             if not exists:
                 self._save_generated_file(connection, conversation_id, message_id, file_row)
@@ -648,10 +687,120 @@ class Database:
                 ON CONFLICT(conversation_id, endpoint_id, container_id) DO UPDATE SET seen_at=excluded.seen_at""",
                 [(conversation_id, endpoint_id, cid, time.time()) for cid in container_ids])
 
-    def list_containers(self, conversation_id, endpoint_id):
+    def list_containers(self, conversation_id, endpoint_id, before=None):
         with self._lock, self._connect() as connection:
             return [r[0] for r in connection.execute("""SELECT container_id FROM conversation_containers
-                WHERE conversation_id=? AND endpoint_id=? ORDER BY seen_at DESC""", (conversation_id, endpoint_id))]
+                WHERE conversation_id=? AND endpoint_id=? AND (? IS NULL OR seen_at<=?)
+                ORDER BY seen_at DESC""", (conversation_id, endpoint_id, before, before))]
+
+    def remember_file_sources(self, conversation_id, message_id, endpoint_id, sources):
+        with self._lock, self._connect() as connection:
+            owner = connection.execute("SELECT conversation_id FROM messages WHERE id=?", (message_id,)).fetchone()
+            if owner is None or owner[0] != conversation_id:
+                raise KeyError(message_id)
+            for source in sources:
+                previous = connection.execute('''SELECT source_json FROM artifact_sources
+                    WHERE message_id=? AND endpoint_id=? AND container_id=? AND file_id=?''',
+                    (message_id, endpoint_id, source['container_id'], source['file_id'])).fetchone()
+                source = {**(json.loads(previous[0]) if previous else {}),
+                          **{key: value for key, value in source.items() if value is not None}}
+                connection.execute("""INSERT INTO artifact_sources VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(message_id, endpoint_id, container_id, file_id) DO UPDATE SET
+                        source_json=excluded.source_json, updated_at=excluded.updated_at""",
+                    (conversation_id, message_id, endpoint_id, source['container_id'], source['file_id'],
+                     json.dumps(source), time.time()))
+
+    def remember_response(self, conversation_id, message_id, endpoint_id, response):
+        response_id = response.get('id')
+        if not response_id:
+            return
+        with self._lock, self._connect() as connection:
+            owner = connection.execute('SELECT conversation_id FROM messages WHERE id=?', (message_id,)).fetchone()
+            if owner is None or owner[0] != conversation_id:
+                raise KeyError(message_id)
+            row = connection.execute('''SELECT response_json FROM saved_responses
+                WHERE conversation_id=? AND endpoint_id=? AND response_id=?''',
+                (conversation_id, endpoint_id, response_id)).fetchone()
+            saved = json.loads(row[0]) if row else {'id': response_id, 'output': []}
+            items = {item.get('id') or json.dumps(item, sort_keys=True): item for item in saved.get('output', [])}
+            for item in response.get('output', []):
+                key = item.get('id') or json.dumps(item, sort_keys=True)
+                items[key] = {**items.get(key, {}), **{k: v for k, v in item.items() if v is not None}}
+            saved.update({key: response[key] for key in ('status', 'previous_response_id', 'model', 'usage', 'input_file_references')
+                          if response.get(key) is not None})
+            saved['output'] = list(items.values())
+            encoded = json.dumps(saved)
+            if row and row[0] == encoded:
+                return
+            connection.execute('''INSERT INTO saved_responses VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(conversation_id, endpoint_id, response_id) DO UPDATE SET
+                    response_json=excluded.response_json, updated_at=excluded.updated_at''',
+                (conversation_id, message_id, endpoint_id, response_id, encoded, time.time()))
+
+    def set_generated_file_path(self, file_id, path):
+        with self._lock, self._connect() as connection:
+            connection.execute('UPDATE generated_files SET sandbox_path=? WHERE id=?', (path, file_id))
+
+    def copy_file_recovery(self, source_message_id, conversation_id, message_id):
+        """Copy durable source references when a conversation is branched."""
+        with self._lock, self._connect() as connection:
+            connection.execute('''INSERT INTO artifact_sources
+                SELECT ?, ?, endpoint_id, container_id, file_id, source_json, updated_at
+                FROM artifact_sources WHERE message_id=?''', (conversation_id, message_id, source_message_id))
+            connection.execute('''INSERT INTO saved_responses
+                SELECT ?, ?, endpoint_id, response_id, response_json, updated_at
+                FROM saved_responses WHERE message_id=?''', (conversation_id, message_id, source_message_id))
+
+    def get_saved_response(self, conversation_id, endpoint_id, response_id):
+        with self._lock, self._connect() as connection:
+            row = connection.execute('''SELECT response_json FROM saved_responses
+                WHERE conversation_id=? AND endpoint_id=? AND response_id=?''',
+                (conversation_id, endpoint_id, response_id)).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def list_file_sources(self, conversation_id, endpoint_id, message_id=None):
+        with self._lock, self._connect() as connection:
+            rows = connection.execute("""SELECT s.source_json FROM artifact_sources s
+                JOIN messages m ON s.message_id=m.id
+                WHERE s.conversation_id=? AND s.endpoint_id=?
+                AND (? IS NULL OR m.rowid <= (SELECT rowid FROM messages WHERE id=? AND conversation_id=?))
+                ORDER BY m.rowid DESC, s.updated_at DESC""",
+                (conversation_id, endpoint_id, message_id, message_id, conversation_id)).fetchall()
+            return [json.loads(row[0]) for row in rows]
+
+    def file_sources(self, conversation_id, *, owner_id=None):
+        with self._lock, self._connect() as connection:
+            rows = connection.execute('''SELECT message_id, endpoint_id, source_json FROM artifact_sources
+                WHERE conversation_id=? AND (? IS NULL OR message_id=?) ORDER BY updated_at DESC''',
+                (conversation_id, owner_id, owner_id)).fetchall()
+            return [dict(owner_id=row['message_id'], endpoint_id=row['endpoint_id'],
+                         source=json.loads(row['source_json'])) for row in rows]
+
+    def pending_file_capture_messages(self):
+        with self._lock, self._connect() as connection:
+            return [row[0] for row in connection.execute('''SELECT id FROM messages
+                WHERE role='assistant' AND json_extract(metadata_json, '$.file_capture.status')
+                IN ('pending', 'saving', 'retrying')''')]
+
+    def finish_file_capture(self, message_id):
+        with self._lock, self._connect() as connection:
+            row = connection.execute('SELECT metadata_json FROM messages WHERE id=?', (message_id,)).fetchone()
+            if row is None:
+                raise KeyError(message_id)
+            metadata = json.loads(row[0])
+            metadata['file_errors'] = []
+            metadata['workspace_sources'] = []
+            connection.execute('UPDATE messages SET metadata_json=? WHERE id=?', (json.dumps(metadata), message_id))
+
+    def update_file_capture(self, message_id, update):
+        with self._lock, self._connect() as connection:
+            row = connection.execute('SELECT metadata_json FROM messages WHERE id=?', (message_id,)).fetchone()
+            if row is None:
+                raise KeyError(message_id)
+            metadata = json.loads(row[0])
+            metadata.setdefault('file_capture', {}).update(update)
+            connection.execute('UPDATE messages SET metadata_json=? WHERE id=?', (json.dumps(metadata), message_id))
+        return metadata['file_capture']
 
     def update_message_metadata(
         self, message_id: str, metadata: dict[str, Any]
@@ -789,6 +938,39 @@ class Database:
                 (conversation_id,),
             ).fetchall()
         return [self._decode_generated_file(row) for row in rows]
+
+    def list_generated_files_through(self, conversation_id, message_id):
+        target = self.get_message(message_id)
+        if target['conversation_id'] != conversation_id:
+            raise KeyError(message_id)
+        with self._lock, self._connect() as connection:
+            rows = connection.execute('''SELECT f.* FROM generated_files f
+                JOIN messages m ON m.id=f.message_id
+                WHERE f.conversation_id=? AND m.rowid<=?
+                ORDER BY m.rowid DESC, f.created_at DESC, f.rowid DESC''',
+                (conversation_id, target['sequence_id'])).fetchall()
+        return [self._decode_generated_file(row) for row in rows]
+
+    def find_generated_source(self, endpoint_id, container_id, file_id):
+        with self._lock, self._connect() as connection:
+            rows = connection.execute('''SELECT * FROM generated_files
+                WHERE source_endpoint_id=? AND source_container_id=? AND source_file_id=?
+                ORDER BY created_at DESC''', (endpoint_id, container_id, file_id)).fetchall()
+        return [self._decode_generated_file(row) for row in rows]
+
+    def generation_response_ids(self, conversation_id, message_id=None):
+        with self._lock, self._connect() as connection:
+            rows = connection.execute('''SELECT j.diagnostics_json FROM generation_jobs j
+                JOIN messages m ON m.id=j.user_message_id
+                WHERE j.conversation_id=?
+                AND (? IS NULL OR m.rowid<=(SELECT rowid FROM messages WHERE id=?))
+                ORDER BY m.rowid DESC''', (conversation_id, message_id, message_id)).fetchall()
+        ids = []
+        for row in rows:
+            diagnostics = json.loads(row[0] or '{}')
+            ids.append(diagnostics.get('response_id'))
+            ids.extend(r.get('id') for r in reversed(diagnostics.get('responses', [])))
+        return [rid for rid in dict.fromkeys(ids) if rid]
 
     def list_message_generated_files(
         self, message_id: str

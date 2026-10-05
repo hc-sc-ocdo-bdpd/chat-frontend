@@ -36,7 +36,7 @@ class FakeClient:
 
 
 def test_large_zip_uses_standard_file_shards_and_reconstructs_exactly(tmp_path, monkeypatch):
-    source = tmp_path / "redaction_lab.zip"
+    source = tmp_path / "project.zip"
     source.write_bytes(bytes(range(256)) * 100)
     client = FakeClient()
 
@@ -44,21 +44,22 @@ def test_large_zip_uses_standard_file_shards_and_reconstructs_exactly(tmp_path, 
     monkeypatch.setattr(provider, "LARGE_FILE_SHARD_BYTES", 4096)
     monkeypatch.setattr(provider, "make_client", lambda _endpoint: client)
 
-    token = provider.upload_file(SimpleNamespace(), source, "redaction_lab.zip")
+    token = provider.upload_file(SimpleNamespace(), source, "project.zip")
     shard = provider._decode_sharded_file(token)
 
     assert shard is not None
     assert len(shard["file_ids"]) == 7
-    assert client.options == [{"max_retries": 0}]
+    assert client.options[0]["max_retries"] == 0
+    assert client.options[0]["timeout"].read == 120
     assert len(client.files.created) == 7
-    assert client.files.created[0][0] == "redaction_lab.zip"
+    assert client.files.created[0][0].startswith("transport-")
 
     reconstructed = b""
     for filename, data, purpose in client.files.created:
         assert purpose == "assistants"
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             assert provider.SHARD_MANIFEST_NAME in archive.namelist()
-            payload = next(name for name in archive.namelist() if name.startswith("payload-"))
+            payload = next(name for name in archive.namelist() if name == "payload.bin")
             reconstructed += archive.read(payload)
 
     assert reconstructed == source.read_bytes()
@@ -68,9 +69,9 @@ def test_large_zip_uses_standard_file_shards_and_reconstructs_exactly(tmp_path, 
 
 def test_sharded_cached_value_expands_into_container_file_ids(monkeypatch):
     token = provider._encode_sharded_file(
-        original_name="redaction_lab.zip",
+        original_name="project.zip",
         file_ids=["file-a", "file-b", "file-c"],
-        shard_names=["redaction_lab.zip", "redaction_lab.zip.part002.zip", "redaction_lab.zip.part003.zip"],
+        shard_names=["project.zip", "project.zip.part002.zip", "project.zip.part003.zip"],
     )
     model = SimpleNamespace(deployment="test-model")
 
@@ -94,10 +95,10 @@ def test_sharded_cached_value_expands_into_container_file_ids(monkeypatch):
         "file-normal", "file-a", "file-b", "file-c"
     ]
     assert "transport-sharded" in arguments["instructions"]
-    assert "redaction_lab.zip" in arguments["instructions"]
+    assert "project.zip" in arguments["instructions"]
 
 
-def test_partial_shard_failure_cleans_up_uploaded_remote_parts(tmp_path, monkeypatch):
+def test_partial_shard_failure_retains_completed_remote_parts(tmp_path, monkeypatch):
     source = tmp_path / "large.zip"
     source.write_bytes(b"a" * 100)
     client = FakeClient()
@@ -116,7 +117,7 @@ def test_partial_shard_failure_cleans_up_uploaded_remote_parts(tmp_path, monkeyp
     with pytest.raises(RuntimeError, match="shard upload failed"):
         provider.upload_file(SimpleNamespace(), source, "large.zip")
 
-    assert client.files.deleted == ["file-1", "file-2"]
+    assert client.files.deleted == []
 
 
 def test_small_file_still_uses_one_standard_upload_without_retries(tmp_path, monkeypatch):
@@ -130,5 +131,6 @@ def test_small_file_still_uses_one_standard_upload_without_retries(tmp_path, mon
     result = provider.upload_file(SimpleNamespace(), source, "small.txt")
 
     assert result == "file-1"
-    assert client.options == [{"max_retries": 0}]
+    assert client.options[0]["max_retries"] == 0
+    assert client.options[0]["timeout"].read == 120
     assert len(client.files.created) == 1

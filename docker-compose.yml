@@ -13,8 +13,14 @@ services:
       APP_PORT: 8000
       APP_DATA_DIR: /app/data
       APP_CONFIG: /app/config/models.yaml
+      APP_MAX_AUTO_CONTINUATIONS: ${APP_MAX_AUTO_CONTINUATIONS:-1}
+      APP_MAX_TIMEOUT_CONTINUATIONS: ${APP_MAX_TIMEOUT_CONTINUATIONS:-1}
     ports:
       - "127.0.0.1:3000:8000"
     volumes:
+      # Mount application source so local patch files are the code actually
+      # executed by the container. Without this, `restart` keeps using the
+      # Python/JS files baked into the last image build.
+      - ./app:/app/app:ro
       - ./data:/app/data
       - ./config:/app/config:ro

@@ -113,14 +113,16 @@ def test_code_files_are_checkpointed_before_generation_finishes(app_client, monk
     main, client = app_client
     saved = threading.Event()
     release = threading.Event()
-    ci = {'id': 'code', 'type': 'code_interpreter_call', 'container_id': 'cntr-early'}
+    ci = {'id': 'code', 'type': 'code_interpreter_call', 'container_id': 'cntr-early',
+          'outputs': [{'type': 'container_file_citation', 'container_id': 'cntr-early',
+                       'file_id': 'file-early', 'filename': '/mnt/data/early.csv'}]}
     actual_stage = main.db.stage_generated_file
     def stage(*args):
         actual_stage(*args)
         saved.set()
     monkeypatch.setattr(main.db, 'stage_generated_file', stage)
     fake = SimpleNamespace(with_options=lambda **kw: nullcontext(SimpleNamespace(containers=SimpleNamespace(files=SimpleNamespace(
-        list=lambda *a, **kw: [SimpleNamespace(id='file-early', path='/mnt/data/early.csv', source='assistant', bytes=3)])))))
+        list=lambda *a, **kw: [])))))
     monkeypatch.setattr(main, 'make_client', lambda endpoint: fake)
     monkeypatch.setattr(main, 'download_generated_file', lambda *args: httpx.Response(200, content=b'123'))
     def stream(**kwargs):
@@ -143,7 +145,10 @@ def test_code_files_are_checkpointed_before_generation_finishes(app_client, monk
     assert job.wait(5)
     final = main.db.list_messages(cid)[-1]
     assert final['metadata']['stopped' if cancel else 'error'] is True
-    assert client.get(final['metadata']['generated_files'][0]['url']).content == b'123'
+    if cancel:
+        assert final['metadata']['generated_files'] == []
+    else:
+        assert client.get(final['metadata']['generated_files'][0]['url']).content == b'123'
 
 
 def test_ambiguous_exact_paths_are_not_guessed():

@@ -150,6 +150,9 @@ def test_chat_with_99_saved_files_continues_and_every_download_survives(app_clie
         assert not any(item["type"] == "input_file" for item in body["input"][-1]["content"])
         assert "index.json" in body["input"][-1]["content"][1]["text"]
         final = response(text="The saved reports are available.", rid=f"resp-{len(requests)}")
+        if not body.get("stream"):
+            assert body["background"] and body["store"]
+            return httpx.Response(200, json=final.model_dump())
         data = {"type": "response.completed", "sequence_number": 0, "response": final.model_dump()}
         return httpx.Response(200, headers={"content-type": "text/event-stream"},
                               content=("data: " + json.dumps(data) + "\n\n").encode())

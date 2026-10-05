@@ -46,6 +46,8 @@ class MessageCreate(BaseModel):
     # Per-request budget. Automatic paid continuations are disabled by default.
     max_output_tokens: int = Field(default=16384, ge=256, le=128000)
     use_code_interpreter: bool = True
+    code_interpreter_memory_limit: Literal["1g", "4g", "16g", "64g"] = "4g"
+    fresh_code_interpreter: bool = False
     use_web_search: bool = True
     research_depth: Literal["quick", "thorough"] = "thorough"
     web_allowed_domains: list[str] = Field(default_factory=list, max_length=100)

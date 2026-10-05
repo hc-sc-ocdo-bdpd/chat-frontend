@@ -182,6 +182,7 @@ def test_opt_in_continuation_is_visible_and_usage_is_summed(make_stream, monkeyp
 def test_failed_retrieval_is_bounded_and_does_not_cancel_or_repost(make_stream):
     client = Client([Stream([created(), httpx.ReadError("lost")])], [httpx.ConnectError("offline")] * 8)
     stream = make_stream(client)
+    stream.max_resume_attempts = 8
     with pytest.raises(httpx.ReadError):
         list(stream)
     stream.close()
@@ -304,7 +305,8 @@ def app_client(tmp_path, monkeypatch):
     monkeypatch.setenv("APP_DATA_DIR", str(tmp_path / "data"))
     sys.modules.pop("app.main", None)
     main = importlib.import_module("app.main")
-    return main, TestClient(main.app)
+    yield main, TestClient(main.app)
+    main._shutting_down.set()
 
 
 @pytest.mark.parametrize("status,reason", [("failed", None), ("incomplete", "max_output_tokens")])
@@ -352,4 +354,3 @@ def test_completed_file_citation_survives_later_provider_failure(app_client, mon
     message = client.get(f"/api/conversations/{conversation['id']}").json()["messages"][-1]
     url = message["metadata"]["generated_files"][0]["url"]
     assert client.get(url).content == b"value\n42\n"
-
