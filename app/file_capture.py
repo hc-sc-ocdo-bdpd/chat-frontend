@@ -7,9 +7,31 @@ from .artifacts import references
 from .file_reads import read_budget
 
 
+class ContainerKeepalive:
+    """Refresh active containers even during long gaps between Python calls."""
+    def __init__(self, touch, *, interval=60.0):
+        self.touch = touch
+        self.interval = interval
+        self.last = {}
+
+    def __call__(self, containers):
+        now = time.monotonic()
+        for container_id in containers:
+            if container_id not in self.last:
+                # Discovery or preflight just used this sandbox. Defer the
+                # first heartbeat rather than adding a redundant request.
+                self.last[container_id] = now
+                continue
+            if now - self.last[container_id] < self.interval:
+                continue
+            self.last[container_id] = now
+            self.touch(container_id)
+
+
 class LiveFileCapture:
-    def __init__(self, capture, *, interval=5.0, final_seconds=30.0):
+    def __init__(self, capture, *, interval=5.0, final_seconds=30.0, heartbeat=None):
         self.capture = capture
+        self.heartbeat = heartbeat
         self.interval = interval
         self._lock = threading.RLock()
         self._wake = threading.Event()
@@ -67,8 +89,9 @@ class LiveFileCapture:
             if self.expired():
                 return
             with self._lock:
+                containers = tuple(sorted(self._containers))
                 snapshot = {'output': [
-                    *({'type': 'code_interpreter_call', 'container_id': cid} for cid in self._containers),
+                    *({'type': 'code_interpreter_call', 'container_id': cid} for cid in containers),
                     *({'type': 'container_file_citation' if row['container_id'] else 'file_path', **row}
                       for row in self._citations.values()),
                     {'type': 'output_text', 'text': '\n'.join(
@@ -81,6 +104,8 @@ class LiveFileCapture:
                 # closing the worker or an idle socket should interrupt it.
                 with read_budget(None, cancelled=self.expired):
                     self.capture(snapshot)
+                if not stopping and self.heartbeat:
+                    self.heartbeat(containers)
             except InterruptedError:
                 pass
             except Exception:

@@ -414,6 +414,7 @@ def retain_sources(endpoint, sources, directory, conversation_id, download, *, d
             return next((f for f in reversed(existing) if f.get('source_endpoint_id') == endpoint.id
                          and f.get('source_container_id') == key[0] and f.get('source_file_id') == key[1]
                          and (source.get('expected_bytes') is None or f['size_bytes'] == source['expected_bytes'])
+                         and (not source.get('expected_sha256') or f.get('sha256') == source['expected_sha256'])
                          and local_file(directory, f, verify=True)), None)
         lock = file_lock((conversation_id, endpoint.id, *key))
         while not lock.acquire(timeout=.1):
@@ -460,6 +461,8 @@ def retain_sources(endpoint, sources, directory, conversation_id, download, *, d
                     os.fsync(output.fileno())
             downloaded = True
             digest = info['sha256']
+            if source.get('expected_sha256') and digest != source['expected_sha256']:
+                raise ValueError('Downloaded bytes do not match the verified sandbox export SHA-256')
             prior = next((f for f in existing if f.get('source_endpoint_id') == endpoint.id
                           and f.get('source_container_id') == key[0] and f.get('source_file_id') == key[1]
                           and f.get('sha256') == digest and local_file(directory, f, verify=True)), None)

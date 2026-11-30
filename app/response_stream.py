@@ -17,7 +17,7 @@ import httpx
 from .diagnostics import aggregate_usage, error_details, field, response_details
 
 logger = logging.getLogger("chat.stream")
-RELIABILITY_REVISION = "2026-10-05-r7"
+RELIABILITY_REVISION = "2026-10-26-r8"
 TERMINAL_STATUSES = {"completed", "failed", "incomplete", "cancelled"}
 DURABLE_START_MODES = {"auto", "always", "never"}
 
@@ -174,8 +174,10 @@ class ResumableResponseStream:
     checkpoint-seeded container boundary so later work does not depend on a
     stale sandbox.
 
-    Long-running requests are created with both background and streaming
-    enabled. Azure only permits a background stream to be resumed when the
+    Text and web-only requests can use background streaming. File-producing
+    requests use foreground streaming to preserve file publication, and fall
+    back to status polling by their stored ID if the connection is lost.
+    Azure only permits a background stream to be resumed when the
     original creation request used stream=true. If that stream disconnects
     after exposing its response ID, the same response is resumed or polled by
     ID. The generation POST is never repeated automatically when its outcome is
@@ -262,6 +264,10 @@ class ResumableResponseStream:
             "timeout_replay_fallbacks": 0,
             "create_retries": 0,
             "request_counts": {},
+            "file_execution_mode": (
+                'foreground' if arguments.get('background') is False else 'background'
+            ) if any(field(tool, 'type') == 'code_interpreter'
+                     for tool in arguments.get('tools', [])) else None,
         }
         if self._include:
             self._diagnostics["include"] = list(self._include)
@@ -283,6 +289,8 @@ class ResumableResponseStream:
             for key in stream._diagnostics:
                 if key in diagnostics:
                     stream._diagnostics[key] = copy.deepcopy(diagnostics[key])
+            if diagnostics.get('file_execution_mode') == 'foreground':
+                stream._current_arguments['background'] = False
         stream._diagnostics["mode"] = "polling after restart"
         return stream
 
@@ -1075,7 +1083,7 @@ class ResumableResponseStream:
             self.current_iterator = iter(stream)
 
     def _should_use_durable_start(self, arguments: dict[str, Any]) -> bool:
-        """Choose polling-first background creation for requests most likely to run long."""
+        """Choose resumable background streaming when the request permits it."""
         if not arguments.get("background"):
             return False
         if self.durable_start_mode == "always":
@@ -1239,7 +1247,8 @@ class ResumableResponseStream:
                 if status not in {"queued", "in_progress"}:
                     return False
                 self.resume_failures = 0
-                if not (prefer_polling or self._polling):
+                if (not (prefer_polling or self._polling)
+                        and self._current_arguments.get('background') is not False):
                     try:
                         self._resume()
                         self._diagnostics["reconnects"] += 1
@@ -1276,7 +1285,8 @@ class ResumableResponseStream:
         if status not in {"queued", "in_progress"}:
             raise RuntimeError(f"Unexpected Azure response status: {status}")
         self.resume_failures = 0
-        if status == "in_progress" and self.stream_attach_failures < 3:
+        if (status == "in_progress" and self.stream_attach_failures < 3
+                and self._current_arguments.get('background') is not False):
             if self._attach_background_stream():
                 return SimpleNamespace(type="app.status", response=response,
                     label="Connected to Azure live stream")
@@ -1381,11 +1391,13 @@ class ResumableResponseStream:
                 self.prior_responses.append(response)
                 self.continuations += 1
                 continuation = {
-                    **self.base_arguments,
+                    **copy.deepcopy(self._current_arguments or self.base_arguments),
                     "previous_response_id": self.response_id,
                     "input": "Continue where the previous response stopped. Finish the original request without repeating completed material.",
                 }
-                container_id = _last_code_container(response)
+                container_id = (_last_code_container(response)
+                                or _last_code_container({"output": self._segment_items})
+                                or self._tool_container(self._current_arguments))
                 if container_id:
                     continuation["tools"] = copy.deepcopy(continuation.get("tools", []))
                     for tool in continuation["tools"]:
@@ -1394,7 +1406,8 @@ class ResumableResponseStream:
                     self._diagnostics["continuation_container_id"] = container_id
                 self._pending_arguments = continuation
                 self._notify()
-                return SimpleNamespace(type="app.status", label=f"Continuing in an additional request ({self.continuations}/{self.max_continuations})")
+                return SimpleNamespace(type="app.status", response=response,
+                    label=f"Continuing in an additional request ({self.continuations}/{self.max_continuations})")
 
             if (event_type == "response.failed" and self._is_container_file_overflow(response)
                     and self.container_rollovers < self.max_container_rollovers):

@@ -5,7 +5,7 @@ import threading
 import time
 import uuid
 
-from . import artifacts, file_reads
+from . import artifacts, file_exports, file_reads
 from .diagnostics import error_details
 
 
@@ -238,20 +238,27 @@ class FileArchiver:
                     with self.make_client(endpoint).with_options(timeout=file_reads.timeout(15), max_retries=0) as client:
                         for cid in sorted(containers):
                             listing_errors = []
+                            exports = [row for row in state.get('exports', [])
+                                       if row.get('container_id') == cid and row.get('sandbox_path') in missing]
                             # Always restrict discovery to paths linked in the
                             # assistant output. A container is not a download
                             # manifest, and its other files remain untouched.
-                            listed = artifacts.list_sources(client, [cid], missing,
+                            listed = artifacts.list_sources(client, [cid], None if exports else missing,
                                                             errors=listing_errors, include_inputs=True)
-                            listing_cache[cid] = (listed, listing_errors)
+                            scoped = []
                             for source in listed:
+                                alias = file_exports.resolve_pending(source, exports)
+                                if alias:
+                                    source = alias
                                 created = source.get('created_at')
-                                if isinstance(created, (int, float)) and created > cutoff:
+                                if not alias and isinstance(created, (int, float)) and created > cutoff:
                                     continue
                                 if source.get('sandbox_path') not in paths:
                                     continue
+                                scoped.append(source)
                                 key = (source['container_id'], source['file_id'])
                                 sources[key] = merge_source(sources.get(key), source)
+                            listing_cache[cid] = (scoped, listing_errors)
                             errors.extend(details(exc, 'list container files') for exc in listing_errors)
                 except Exception as exc:
                     errors.append(details(exc, 'list container files'))
@@ -323,7 +330,8 @@ class FileArchiver:
 
 def matches(record, source):
     return bool(record and (source.get('expected_bytes') is None or
-                            record['size_bytes'] == source['expected_bytes']))
+                            record['size_bytes'] == source['expected_bytes'])
+                and (not source.get('expected_sha256') or record.get('sha256') == source['expected_sha256']))
 
 
 def merge_source(previous, source):

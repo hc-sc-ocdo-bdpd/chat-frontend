@@ -77,7 +77,7 @@ def test_build_response_arguments_can_pin_explicit_container():
         container_id="cntr-fixed",
     )
     assert args["tools"][0] == {"type": "code_interpreter", "container": "cntr-fixed"}
-    assert args["background"] is True
+    assert args["background"] is False
     assert args["stream"] is True
 
 

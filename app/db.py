@@ -790,6 +790,10 @@ class Database:
             metadata = json.loads(row[0])
             metadata['file_errors'] = []
             metadata['workspace_sources'] = []
+            if metadata.get('file_delivery'):
+                delivery = metadata['file_delivery']
+                delivery.update(status='saved', missing_paths=[],
+                                saved_requested_count=delivery.get('requested_count', 0))
             connection.execute('UPDATE messages SET metadata_json=? WHERE id=?', (json.dumps(metadata), message_id))
 
     def update_file_capture(self, message_id, update):

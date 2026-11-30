@@ -682,6 +682,16 @@ test("stale status snapshots cannot revive a completed generation", async () => 
   }), "completed");
 });
 
+test("completion preserves an explicit missing-file status", async () => {
+  const label = await page.evaluate(() => {
+    const g = registerGeneration({ id: "missing-files", conversation_id: "a", status: "running", last_sequence: 0 });
+    applyGenerationEvent(g, { type: "done", sequence: 1,
+      status_label: "Response completed, 2 files unavailable", completed_at: 1 });
+    return g.status_label;
+  });
+  assert.equal(label, "Response completed, 2 files unavailable");
+});
+
 test("duplicate browser stream events never duplicate output", async () => {
   assert.equal(await page.evaluate(() => {
     const g = registerGeneration({ id: "duplicates", conversation_id: "a", status: "running", last_sequence: 0 });

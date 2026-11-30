@@ -116,7 +116,7 @@ class GenerationJob:
                 self.status_label = "Writing response"
             elif event_type == "done":
                 self.status = "completed"
-                self.status_label = "Completed"
+                self.status_label = str(event.get("status_label") or "Completed")
                 self.completed_at = float(event.get("completed_at") or time.time())
                 assistant = event.get("assistant_message") or {}
                 self.assistant_message_id = assistant.get("id")

@@ -510,9 +510,12 @@ def build_response_arguments(
 
     if stream:
         arguments["stream"] = True
-        # Background mode supplies a saved response ID for reconnection.
-        # ResumableResponseStream chooses polling or streaming for delivery.
-        arguments["background"] = True
+        # Keep file-producing execution on the same foreground path as the
+        # export preflight. Background responses can finish without publishing
+        # the generated cfile resources, even when their tool calls completed.
+        # store=True still permits status recovery by response ID. The app's
+        # generation worker is independent of the browser connection.
+        arguments["background"] = not use_code_interpreter
 
     return arguments
 

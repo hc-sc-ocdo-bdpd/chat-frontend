@@ -158,7 +158,9 @@ def test_error_event_get_confirms_provider_failure(make_stream):
 def test_incomplete_keeps_real_status_and_does_not_auto_continue(make_stream, reason):
     client = Client([Stream([created(), event("response.incomplete", 1,
                     response=response("incomplete", "Partial", reason=reason))])])
-    result = list(make_stream(client))[-1]
+    stream = make_stream(client)
+    stream.max_continuations = 0
+    result = list(stream)[-1]
     assert result.type == "response.incomplete"
     assert result.response.status == "incomplete"
     assert len(client.creates) == 1

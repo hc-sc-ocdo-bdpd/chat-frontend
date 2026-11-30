@@ -1906,7 +1906,7 @@ function applyGenerationEvent(generation, event) {
 
     case "done":
       generation.status = "completed";
-      generation.status_label = "Completed";
+      generation.status_label = event.status_label || "Completed";
       generation.completed_at = event.completed_at;
       generation.assistant_message_id = event.assistant_message?.id || null;
       break;
