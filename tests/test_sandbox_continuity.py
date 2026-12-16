@@ -1,5 +1,7 @@
 from types import SimpleNamespace
 
+import pytest
+
 from app.schemas import MessageCreate
 from test_response_recovery import app_client, event
 
@@ -23,11 +25,16 @@ def _saved_response(container_id, *, status="incomplete", text="Work is in progr
     return {"id": "resp_previous", "status": status, "output": output}
 
 
-def test_token_limit_continue_reuses_exact_live_container(app_client, monkeypatch):
+@pytest.mark.parametrize("status, text, logs", [
+    ("incomplete", "Work is in progress.", ""),
+    ("completed", "[Download report](sandbox:/mnt/data/report.zip)", ""),
+    ("completed", "[Download report](sandbox:/mnt/data/report.zip)", "Recovered from MemoryError"),
+])
+def test_followup_reuses_exact_live_container(app_client, monkeypatch, status, text, logs):
     main, client = app_client
     conversation = client.post("/api/conversations", json={}).json()
     owner = main.db.add_message(conversation["id"], "user", "Build the project", {})
-    saved = _saved_response("cntr_live")
+    saved = _saved_response("cntr_live", status=status, text=text, logs=logs)
     main.db.remember_response(conversation["id"], owner["id"], "azure-openai", saved)
     main.db.update_conversation(
         conversation["id"], previous_response_id="resp_previous",
@@ -37,6 +44,7 @@ def test_token_limit_continue_reuses_exact_live_container(app_client, monkeypatc
         "usable": True, "status": "active", "memory_limit": "4g"
     })
     monkeypatch.setattr(main, "_container_file_ids", lambda *_args: [])
+    monkeypatch.setattr(main, "FILE_EXPORT_PREFLIGHT_MODE", "always")
     calls = []
 
     def stream(**kwargs):

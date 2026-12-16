@@ -7,7 +7,6 @@ import uuid
 import weakref
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
 
 import httpx
 
@@ -75,7 +74,12 @@ class UploadSession:
                 or isinstance(error, (httpx.TransportError, TimeoutError))
                 or type(error).__name__ in {"APIConnectionError", "APITimeoutError"})
 
-    def send(self, operation, handle, *, part=1, parts=1, size_bytes=0):
+    @classmethod
+    def can_retry_as_parts(cls, error):
+        # Rate limiting and conflicts should retry the same request with backoff.
+        return cls.transient(error) and field(error, "status_code") not in {409, 429}
+
+    def send(self, operation, handle, *, part=1, parts=1, size_bytes=0, fallback_to_parts=False):
         # Only file uploads are retried here. Never use this for Responses POSTs.
         for attempt in range(1, 4):
             self.check()
@@ -89,7 +93,8 @@ class UploadSession:
                                   "request_id": field(result, "_request_id")})
                 return result
             except Exception as error:
-                retry = self.transient(error) and attempt < 3
+                retry = (self.transient(error) and attempt < 3
+                         and not (fallback_to_parts and self.can_retry_as_parts(error)))
                 self.on_progress({**update, "status": "retrying" if retry else "failed",
                                   "failure": error_details(error)})
                 if not retry:
@@ -101,47 +106,3 @@ class UploadSession:
                     delay = 2 ** attempt
                 if self.cancel_event.wait(delay):
                     self.check()
-
-
-REASSEMBLE_SOURCE = '''from pathlib import Path
-import hashlib, json, os, zipfile
-
-def reassemble(transfer_id, directory="/mnt/data"):
-    root = Path(directory)
-    parts = {}
-    manifest = None
-    for candidate in root.glob("*.zip"):
-        try:
-            with zipfile.ZipFile(candidate) as archive:
-                info = json.loads(archive.read("transport.json"))
-                if info.get("transfer_id") == transfer_id:
-                    manifest = info
-                    parts[info["part_index"]] = candidate
-        except (OSError, KeyError, ValueError, zipfile.BadZipFile):
-            continue
-    if not manifest:
-        raise FileNotFoundError("No matching transport parts")
-    name = manifest["original_name"]
-    if Path(name).name != name or name in ("", ".", ".."):
-        raise ValueError("Invalid output filename")
-    destination = root / name
-    temporary = root / (".reassemble-" + transfer_id + ".tmp")
-    digest = hashlib.sha256()
-    length = 0
-    try:
-        with temporary.open("wb") as output:
-            for index in range(manifest["part_count"]):
-                if index not in parts:
-                    raise FileNotFoundError("Missing transport part " + str(index + 1))
-                with zipfile.ZipFile(parts[index]) as archive, archive.open("payload.bin") as source:
-                    for block in iter(lambda: source.read(1024 * 1024), b""):
-                        output.write(block)
-                        digest.update(block)
-                        length += len(block)
-        if length != manifest["size_bytes"] or digest.hexdigest() != manifest["sha256"]:
-            raise ValueError("Reconstructed file failed size or SHA-256 verification")
-        os.replace(temporary, destination)
-    finally:
-        temporary.unlink(missing_ok=True)
-    return destination
-'''

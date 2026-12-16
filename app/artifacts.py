@@ -387,6 +387,42 @@ def find_in_history(endpoint, response_ids, target, known_containers=(), *, save
     raise FileNotFoundError('No downloadable file matching this link was found in the available provider records. Open File status to inspect saved files and possible path mismatches.')
 
 
+def retain_verified_output(endpoint, export, content, directory, conversation_id, *, database, owner_id):
+    """Keep an exact local copy when the sandbox has no provider file ID."""
+    path = _container_path(export['sandbox_path'])
+    digest = hashlib.sha256(content).hexdigest()
+    if not path or len(content) != export['expected_bytes'] or digest != export['expected_sha256']:
+        raise ValueError('File bytes do not match the verified export')
+    file_reads.check()
+    with file_lock((conversation_id, owner_id, path, digest)):
+        for record in database.list_message_generated_files(owner_id):
+            if (record.get('sandbox_path') == path and record.get('sha256') == digest
+                    and local_file(directory, record, verify=True)):
+                return record
+        filename = Path(path).name
+        retained_id = str(uuid.uuid4())
+        stored_name = str(Path(conversation_id) / f'{retained_id}{Path(filename).suffix[:16]}')
+        destination = Path(directory) / stored_name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        temporary = destination.with_suffix(destination.suffix + '.part')
+        record = {'id': retained_id, 'original_name': filename, 'stored_name': stored_name, 'sandbox_path': path,
+                  'content_type': mimetypes.guess_type(filename)[0] or 'application/octet-stream',
+                  'size_bytes': len(content), 'sha256': digest, 'source_endpoint_id': endpoint.id,
+                  'source_container_id': export['container_id'], 'created_at': time.time(), 'message_id': owner_id}
+        try:
+            with temporary.open('xb') as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            temporary.replace(destination)
+            database.stage_generated_file(conversation_id, owner_id, record)
+        except Exception:
+            temporary.unlink(missing_ok=True)
+            destination.unlink(missing_ok=True)
+            raise
+        return record
+
+
 def retain_sources(endpoint, sources, directory, conversation_id, download, *, database=None, owner_id=None, errors=None,
                    refresh=True, cancelled=None, on_progress=None, on_bytes=None):
     """Save each successful file independently, with atomic writes and hashes."""

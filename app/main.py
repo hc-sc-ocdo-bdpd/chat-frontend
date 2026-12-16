@@ -21,7 +21,7 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from .config import AppConfig, EndpointConfig, ModelConfig, load_config
-from . import artifacts, file_exports, file_reads, file_status
+from . import artifacts, file_exports, file_reads, file_status, file_transfers
 from .file_bundles import SourceFile, bundle_prompt, plan_files, upload_bundle
 from .file_capture import ContainerKeepalive, LiveFileCapture
 from .file_archive import FileArchiver
@@ -36,9 +36,8 @@ from .jobs import (
     GenerationJob,
 )
 from .provider import (
-    _decode_sharded_file,
-    LARGE_FILE_SHARD_BYTES,
-    LARGE_FILE_SHARD_THRESHOLD_BYTES,
+    MAX_FILE_BYTES,
+    SHARDED_FILE_PREFIX,
     build_history_input,
     download_generated_file,
     extract_web_research,
@@ -78,7 +77,8 @@ CONFIG_PATH = os.getenv(
     "APP_CONFIG",
     str(PROJECT_ROOT / "config" / "models.yaml"),
 )
-MAX_UPLOAD_BYTES = int(os.getenv("APP_MAX_UPLOAD_MB", "500")) * 1024 * 1024
+MAX_UPLOAD_BYTES = min(int(os.getenv("APP_MAX_UPLOAD_MB", "512")) * 1024 * 1024, MAX_FILE_BYTES)
+MAX_DIRECT_INPUT_BYTES = 50 * 1024 * 1024
 UPLOAD_DIR = DATA_DIR / "uploads"
 GENERATED_DIR = DATA_DIR / "generated"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
@@ -361,18 +361,21 @@ def _select_code_container(
         return result
 
     saved = db.get_saved_response(conversation["id"], endpoint.id, response_id)
-    if saved and execution_summary(saved).get("unhealthy"):
-        return {**result, "fresh": True, "reason": "previous_execution_failed"}
-    if not saved or saved.get("status") != "incomplete":
-        return {**result, "reason": "provider_response_chain"}
+    containers, _, links = artifacts.references(saved or {})
+    completed_with_files = saved and saved.get("status") == "completed" and containers and links
+    if not completed_with_files:
+        if saved and execution_summary(saved).get("unhealthy"):
+            return {**result, "fresh": True, "reason": "previous_execution_failed"}
+        if not saved or saved.get("status") != "incomplete":
+            return {**result, "reason": "provider_response_chain"}
 
-    containers = artifacts.references(saved or {})[0]
-    if not containers:
-        containers = db.list_containers(conversation["id"], endpoint.id)
-    if not containers:
-        return {**result, "fresh": True, "reason": "previous_container_unknown"}
-
-    container_id = containers[-1] if saved and artifacts.references(saved)[0] else containers[0]
+    if containers:
+        container_id = containers[-1]
+    else:
+        history = db.list_containers(conversation["id"], endpoint.id)
+        if not history:
+            return {**result, "fresh": True, "reason": "previous_container_unknown"}
+        container_id = history[0]
     probe = _probe_code_container(endpoint, container_id)
     if not probe.get("usable"):
         return {**result, "fresh": True, "reason": probe.get("reason", "container_unavailable"), "probe": probe}
@@ -429,8 +432,11 @@ def combined_instructions(
     conversation: dict[str, Any], payload: MessageCreate | None = None,
     *, sandbox_restarted: bool = False,
     archive_member_counts: list[tuple[str, int]] | None = None,
+    input_loader_name: str | None = None,
 ) -> str:
     parts = [config.default_instructions.strip()]
+    if input_loader_name:
+        parts.append(file_transfers.input_loader_instructions(input_loader_name))
     project_id = conversation.get("project_id")
     if project_id:
         try:
@@ -549,7 +555,7 @@ def prepare_provider_files(
     named_provider_files: list[tuple[dict[str, Any], str]] = []
 
     def add_file(file_row: dict[str, Any], provider_file_id: str) -> None:
-        if provider_file_id not in provider_file_ids:
+        if not provider_file_id.startswith(SHARDED_FILE_PREFIX) and provider_file_id not in provider_file_ids:
             provider_file_ids.append(provider_file_id)
         named_provider_files.append((file_row, provider_file_id))
 
@@ -570,24 +576,11 @@ def prepare_provider_files(
     setters = {"attachment": db.set_provider_file,
                "project": db.set_project_provider_file,
                "generated": db.set_generated_provider_file}
-    def slot_cost(item):
-        if isinstance(item, list):
-            # Conservative ZIP overhead estimate; compression only reduces it.
-            size = sum(s.path.stat().st_size * 1.001 + 4096 +
-                       len(json.dumps(s.row, ensure_ascii=True)) * 3 for s in item) + 4096
-        else:
-            cached = item.row["provider_files"].get(endpoint.id)
-            if cached:
-                shard = _decode_sharded_file(cached)
-                return len(shard["file_ids"]) if shard else 1
-            size = item.path.stat().st_size
-        return max(1, int((size + LARGE_FILE_SHARD_BYTES - 1) // LARGE_FILE_SHARD_BYTES)) if size >= LARGE_FILE_SHARD_THRESHOLD_BYTES else 1
-
     def upload(endpoint, path, name):
         return upload_file(endpoint, path, name, cache_dir=DATA_DIR / "upload-parts",
                            on_progress=on_progress, cancel_event=cancel_event)
 
-    planned = plan_files(sources, slot_cost=slot_cost)
+    planned = plan_files(sources)
     for item in planned:
         if cancel_event and cancel_event.is_set():
             from .upload_session import UploadInterrupted
@@ -604,7 +597,8 @@ def prepare_provider_files(
         else:
             row = item.row
             provider_file_id = row["provider_files"].get(endpoint.id)
-            if not provider_file_id:
+            if not provider_file_id or (provider_file_id.startswith(SHARDED_FILE_PREFIX)
+                                        and not file_transfers.decode_transfer(provider_file_id)):
                 provider_file_id = upload(endpoint, item.path, row["original_name"])
                 setters[item.kind](row["id"], endpoint.id, provider_file_id)
         add_file(row, provider_file_id)
@@ -618,18 +612,34 @@ def build_input_payload(
     payload: MessageCreate,
     named_provider_files: list[tuple[dict[str, Any], str]],
     allow_previous_response: bool = True,
+    input_loader_name: str | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
     current_content: list[dict[str, str]] = [
         {"type": "input_text", "text": payload.content.strip()}
     ]
-    archive_context = bundle_prompt(named_provider_files)
+    archive_context = bundle_prompt(named_provider_files, staged=bool(input_loader_name))
     if archive_context:
         current_content.append({"type": "input_text", "text": archive_context})
-    current_content.extend(
-        {"type": "input_file", "file_id": provider_file_id}
-        for file_row, provider_file_id in named_provider_files
-        if supports_context_stuffing(file_row["original_name"]) and not _decode_sharded_file(provider_file_id)
-    )
+    transferred = [item.input_path(staged=bool(input_loader_name)) for _, file_id in named_provider_files
+                   if (item := file_transfers.decode_transfer(file_id))]
+    if transferred:
+        locations = ("Use these original input paths once the input loader completes successfully: " if input_loader_name
+                     else "These verified original input files are available in Code Interpreter. Use their paths: ")
+        current_content.append({"type": "input_text", "text": locations + json.dumps(list(dict.fromkeys(transferred)))})
+    # Direct model inputs share a 50 MB budget. All files remain available
+    # intact in Code Interpreter, including those that do not fit this budget.
+    direct_bytes = 0
+    direct_ids = set()
+    for file_row, provider_file_id in named_provider_files:
+        size = file_row.get("size_bytes", 0)
+        if (not provider_file_id.startswith(SHARDED_FILE_PREFIX)
+                and supports_context_stuffing(file_row["original_name"])
+                and provider_file_id not in direct_ids
+                and size < MAX_DIRECT_INPUT_BYTES
+                and direct_bytes + size <= MAX_DIRECT_INPUT_BYTES):
+            current_content.append({"type": "input_file", "file_id": provider_file_id})
+            direct_ids.add(provider_file_id)
+            direct_bytes += size
     current_input: dict[str, Any] = {
         "role": "user",
         "content": current_content,
@@ -856,28 +866,26 @@ def capture_code_files(endpoint, item, conversation_id, owner_id, errors, *, can
 
 
 def _expanded_provider_ids(provider_file_ids):
-    expanded = []
-    for token in provider_file_ids:
-        shard = _decode_sharded_file(token)
-        expanded.extend(shard["file_ids"] if shard else [token])
-    return list(dict.fromkeys(expanded))
+    return list(dict.fromkeys(provider_file_ids))
 
 
-def _needs_file_export_preflight(payload, use_code_interpreter):
+def _needs_file_export_preflight(payload: MessageCreate, use_code_interpreter: bool, *, has_input_files: bool) -> bool:
     if not use_code_interpreter:
         return False
     if FILE_EXPORT_PREFLIGHT_MODE in {"0", "false", "no", "never", "off"}:
         return False
     if FILE_EXPORT_PREFLIGHT_MODE in {"1", "true", "yes", "always", "on"}:
         return True
-    return (
-        int(payload.max_output_tokens or 0) >= FILE_EXPORT_PREFLIGHT_TOKEN_THRESHOLD
-        or str(payload.reasoning_effort or "").lower() in {"xhigh", "max"}
+    # Auto mode requires input files before checking downloads.
+    return has_input_files and (
+        payload.fresh_code_interpreter
+        or payload.max_output_tokens >= FILE_EXPORT_PREFLIGHT_TOKEN_THRESHOLD
+        or payload.reasoning_effort.lower() in {"xhigh", "max"}
     )
 
 
 def _preflight_code_interpreter_container(
-    endpoint, model, provider_file_ids, generation_id, memory_limit="4g"
+    endpoint, model, provider_file_ids, generation_id, memory_limit="4g", *, container_id=None
 ):
     """Create the real CI container and prove generated-file download before costly work.
 
@@ -892,15 +900,12 @@ def _preflight_code_interpreter_container(
 
     client = make_client(endpoint)
     try:
-        create_kwargs = {
-            "name": f"chat-{str(generation_id)[:24]}",
-            "file_ids": expanded_ids,
-            "memory_limit": memory_limit,
-        }
-        container = client.with_options(timeout=60.0, max_retries=0).containers.create(**create_kwargs)
-        container_id = str(field(container, "id") or "")
         if not container_id:
-            raise RuntimeError("Azure created no Code Interpreter container ID.")
+            container = client.with_options(timeout=60.0, max_retries=0).containers.create(
+                name=f"chat-{str(generation_id)[:24]}", file_ids=expanded_ids, memory_limit=memory_limit)
+            container_id = str(field(container, "id") or "")
+            if not container_id:
+                raise RuntimeError("Azure created no Code Interpreter container ID.")
 
         nonce = uuid.uuid4().hex
         probe_path = f"/mnt/data/__chat_file_export_probe_{nonce[:12]}.txt"
@@ -1032,7 +1037,7 @@ def _container_file_ids(endpoint, container_id):
     return list(dict.fromkeys(source["file_id"] for source in sources if source.get("file_id")))
 
 
-def _repair_missing_sandbox_files(endpoint, model, container_id, previous_response_id, missing_paths):
+def _repair_missing_sandbox_files(endpoint, model, container_id, previous_response_id, missing_paths, *, verified=None):
     """Ask the same stored response context to finish only missing file delivery.
 
     This is a single synchronous repair turn against the already-live Code
@@ -1049,8 +1054,7 @@ def _repair_missing_sandbox_files(endpoint, model, container_id, previous_respon
             paths.append(path)
     if not container_id or not previous_response_id or not paths:
         return {}, []
-    if len(paths) > 8:
-        paths = paths[:8]
+    verified = verified or {}
 
     prompt = (
         "File delivery repair only. Do not redo the user's research or analysis. "
@@ -1064,12 +1068,37 @@ def _repair_missing_sandbox_files(endpoint, model, container_id, previous_respon
           "substitute a different artifact merely because its filename looks similar, and do not repeat web research. "
           "After writing, close and reopen each exact file, verify it is a non-empty regular file, and for ZIP files "
           "run an integrity test. In your response, link only the exact paths you successfully verified. If a promised "
-          "artifact cannot be faithfully completed from the existing work, say so and do not create a fake file."
+          "artifact cannot be faithfully completed from the existing work, say so and do not create a fake file. "
+          "Attach the files as native Code Interpreter file citations for download."
     )
+    if verified:
+        prompt += ("\nThese files were already verified. For them, attach only the existing original, without "
+                   "recreating, editing or replacing it. You can also attach its verified export copy. "
+                   "Omit any unavailable files. The original paths and their verified copies are:\n"
+                   + json.dumps({path: verified[path]['export_path'] for path in paths if path in verified}))
+
+    wanted = set(paths)
+    found = {}
+
+    def collect(sources):
+        for source in sources:
+            if source.get('container_id') != container_id or not source.get('file_id') or source.get('origin') == 'user':
+                continue
+            source = file_exports.verified_source(source, verified) or source
+            if source.get('sandbox_path') in wanted:
+                found[source['file_id']] = source
+
+    def resolved():
+        return {source['sandbox_path'] for source in found.values()}
 
     client = make_client(endpoint)
     try:
         request_client = client.with_options(timeout=300.0, max_retries=0)
+        if verified:
+            # Earlier exports may have appeared in the listing while the other files were being checked.
+            collect(artifacts.list_sources(request_client, [container_id], errors=[]))
+            if resolved() == wanted:
+                return {}, list(found.values())
         result = request_client.responses.create(
             model=model.deployment,
             previous_response_id=previous_response_id,
@@ -1082,29 +1111,23 @@ def _repair_missing_sandbox_files(endpoint, model, container_id, previous_respon
             include=['code_interpreter_call.outputs'],
         )
         raw = artifacts.raw(result)
+        if file_exports.export_is_blocked(raw):
+            raise file_exports.FileExportBlocked('Azure blocked this file delivery.')
         if field(raw, 'status') not in {None, 'completed'}:
             raise RuntimeError(f"File delivery repair ended with status {field(raw, 'status')!r}.")
 
-        _, citations, _ = artifacts.references(raw)
-        found = {}
-        for source in citations:
-            if source.get('sandbox_path') in paths:
-                found[(source.get('container_id'), source.get('file_id'))] = source
-
+        collect(artifacts.references(raw)[1])
         listing_errors = []
         for delay in (0, 0.5, 1.0, 2.0):
+            if resolved() == wanted:
+                break
             if delay:
                 time.sleep(delay)
-            for source in artifacts.list_sources(
-                request_client, [container_id], set(paths), errors=listing_errors, include_inputs=True
-            ):
-                found[(source.get('container_id'), source.get('file_id'))] = source
-            resolved = {source.get('sandbox_path') for source in found.values()}
-            if set(paths).issubset(resolved):
-                break
+            collect(artifacts.list_sources(request_client, [container_id], None if verified else wanted,
+                                           errors=listing_errors))
         if listing_errors and not found:
             raise RuntimeError('Azure did not expose repaired files through the container file API.') from listing_errors[-1]
-        return raw, [source for key, source in found.items() if all(key)]
+        return raw, list(found.values())
     finally:
         close = getattr(client, 'close', None)
         if callable(close):
@@ -1161,10 +1184,12 @@ def _export_unpublished_sandbox_file(endpoint, model, container_id, sandbox_path
             include=['code_interpreter_call.outputs'],
         )
         raw = artifacts.raw(result)
+        if file_exports.export_is_blocked(raw):
+            raise file_exports.FileExportError('Azure blocked this file export.', raw, reason='export_blocked')
         if field(raw, 'status') not in {None, 'completed'}:
             raise file_exports.FileExportError('The file-export response did not complete.', raw,
                                                reason='export_incomplete')
-        evidence = file_exports.execution_result(raw, source_path, export_path)
+        evidence = file_exports.execution_result(raw, source_path, export_path, container_id=container_id)
         if evidence and evidence['status'] != 'verified':
             raise file_exports.FileExportError(
                 'Code Interpreter could not verify the requested source file.', raw,
@@ -1221,7 +1246,8 @@ def _export_unpublished_sandbox_file(endpoint, model, container_id, sandbox_path
                     'Azure did not publish the forced export as a downloadable container file.', raw,
                     reason='file_metadata_unavailable', pending_export=pending_export) from cause
             raise file_exports.FileExportError(
-                'No file ID was published for this export. Source-file existence is unconfirmed.', raw,
+                ('Code Interpreter verified the file. Azure has yet to supply a download ID.' if evidence else
+                 'No file ID was published for this export. Source-file existence is unconfirmed.'), raw,
                 pending_export=pending_export)
 
         source = dict(next(iter(candidates.values())))
@@ -1236,6 +1262,36 @@ def _export_unpublished_sandbox_file(endpoint, model, container_id, sandbox_path
         close = getattr(client, 'close', None)
         if callable(close):
             close()
+
+
+def _retain_verified_export(endpoint, model, export, response, conversation_id, owner_id):
+    if not file_exports.can_read_verified_copy(export, response):
+        return None
+    with make_client(endpoint) as client:
+        content = file_exports.read_verified_copy(client, model, export)
+    return artifacts.retain_verified_output(endpoint, export, content, GENERATED_DIR, conversation_id,
+                                             database=db, owner_id=owner_id)
+
+
+def _previous_export_blocked(message, path):
+    """Older releases kept delivery blocks in the generation diagnostics."""
+    match = re.fullmatch(r'/api/generations/([\w-]+)/diagnostics', message['metadata'].get('diagnostics_url', ''))
+    if not match:
+        return False
+    try:
+        job = db.get_generation_job(match[1])
+    except KeyError:
+        return False
+    if job.get('assistant_message_id') != message['id'] or job.get('conversation_id') != message['conversation_id']:
+        return False
+    diagnostics = job.get('diagnostics') or {}
+    repair = diagnostics.get('file_delivery_repair') or {}
+    if repair.get('blocked') and path in repair.get('paths', []):
+        return True
+    return any(attempt.get('path') == path and (
+        attempt.get('reason') == 'export_blocked' or attempt.get('code') == 'content_filter' or
+        (attempt.get('verified_read') or {}).get('type') == 'FileExportBlocked'
+    ) for attempt in diagnostics.get('file_export_recovery', []))
 
 
 def finish_file_capture(job, records, downloads, errors=None, *, input_index=None, linked=()):
@@ -1298,6 +1354,9 @@ def recover_message_file(conversation_id: str, message_id: str, payload: FileRec
             raise HTTPException(404, "Message not found")
         if not path or path not in artifacts.linked_paths(message["content"]):
             raise HTTPException(400, "The requested sandbox path is not linked in this message")
+        capture_state = message['metadata'].get('file_capture') or {}
+        verified_export = file_exports.verified_by_path(capture_state.get('exports', [])).get(path)
+        expected = {key: verified_export[key] for key in ('expected_bytes', 'expected_sha256')} if verified_export else {}
         local = db.list_generated_files_through(conversation_id, message_id)
         by_id = {f["id"]: f for f in local}
         metadata_files = message.get("metadata", {}).get("generated_files", [])
@@ -1308,6 +1367,9 @@ def recover_message_file(conversation_id: str, message_id: str, payload: FileRec
             # A filename can identify a retained file when its path is absent.
             candidates = [f for f in local if f.get('message_id') == message_id
                           and not f.get("sandbox_path") and f["original_name"] == Path(path).name]
+        if expected:
+            candidates = [row for row in candidates if row.get('sha256') == expected['expected_sha256']
+                          and row.get('size_bytes') == expected['expected_bytes']]
         chosen = artifacts.choose_local(candidates)
         if chosen:
             if not artifacts.local_file(GENERATED_DIR, chosen, verify=True):
@@ -1332,9 +1394,11 @@ def recover_message_file(conversation_id: str, message_id: str, payload: FileRec
                     load_response=lambda rid: db.get_saved_response(conversation_id, endpoint.id, rid),
                     save_response=lambda raw: db.remember_response(conversation_id, message_id, endpoint.id, raw))
                 errors = []
-                records = artifacts.retain_sources(endpoint, [source], GENERATED_DIR, conversation_id,
+                records = artifacts.retain_sources(endpoint, [{**source, **expected}], GENERATED_DIR, conversation_id,
                     download_generated_file, database=db, owner_id=message_id, errors=errors, refresh=False)
                 if not records:
+                    if expected:
+                        raise FileNotFoundError('The candidate could not be saved as this verified file')
                     raise RuntimeError("Azure located the file but downloading it failed. Try the link again.")
                 record = records[0]
             except FileNotFoundError as original_exc:
@@ -1346,36 +1410,78 @@ def recover_message_file(conversation_id: str, message_id: str, payload: FileRec
                 try:
                     model_id = message.get('metadata', {}).get('model_id') or conversation.get('model_id')
                     _, model = get_endpoint_and_model(endpoint_id, model_id)
-                    capture_state = message.get('metadata', {}).get('file_capture') or {}
-                    containers = list(dict.fromkeys(
-                        list(capture_state.get('containers') or []) +
-                        list(db.list_containers(conversation_id, endpoint.id, before=message['created_at']))
-                    ))
-                    if not containers:
-                        raise original_exc
-                    saved = db.get_saved_response(conversation_id, endpoint.id,
-                                                   message.get('metadata', {}).get('response_id'))
-                    response_containers = artifacts.references(saved or {})[0]
-                    # Database container history is newest first. Prefer the
-                    # actual response workspace over a stale earlier sandbox.
-                    container_id = response_containers[-1] if response_containers else containers[0]
-                    source, export_response = _export_unpublished_sandbox_file(
-                        endpoint, model, container_id, path
-                    )
-                    db.remember_file_sources(conversation_id, message_id, endpoint.id, [source])
-                    errors = []
-                    records = artifacts.retain_sources(
-                        endpoint, [source], GENERATED_DIR, conversation_id,
-                        download_generated_file, database=db, owner_id=message_id,
-                        errors=errors, refresh=False
-                    )
-                    if not records:
-                        raise RuntimeError(
-                            'Azure published the recovery file but the app could not save its bytes.'
+                    record = None
+                    if _previous_export_blocked(message, path):
+                        raise file_exports.FileExportBlocked('Azure blocked delivery of this file.')
+                    if verified_export and verified_export.get('response_id'):
+                        proof = db.get_saved_response(conversation_id, endpoint.id, verified_export['response_id'])
+                        parent_id = message['metadata'].get('response_id')
+                        parent = db.get_saved_response(conversation_id, endpoint.id, parent_id) if parent_id else None
+                        if proof and file_exports.export_is_blocked(proof):
+                            raise file_exports.FileExportBlocked('Azure blocked delivery of this file.')
+                        if (parent and parent.get('status') == 'completed' and not file_exports.export_is_blocked(parent)
+                                and verified_export['container_id'] in artifacts.references(parent)[0]):
+                            try:
+                                repair, sources = _repair_missing_sandbox_files(
+                                    endpoint, model, verified_export['container_id'], parent_id, [path],
+                                    verified={path: verified_export})
+                            except Exception as exc:
+                                if (isinstance(exc, file_exports.FileExportBlocked)
+                                        or error_details(exc).get('code') == 'content_filter'):
+                                    raise file_exports.FileExportBlocked('Azure blocked delivery of this file.') from exc
+                                if getattr(exc, 'status_code', None) in {401, 403}:
+                                    raise
+                                repair, sources = {}, []
+                            if repair.get('id'):
+                                db.remember_response(conversation_id, message_id, endpoint.id, repair)
+                                verified_export['publication_response_id'] = repair['id']
+                                db.update_file_capture(message_id, {'exports': capture_state['exports']})
+                            records = artifacts.retain_sources(endpoint, sources, GENERATED_DIR, conversation_id,
+                                download_generated_file, database=db, owner_id=message_id, errors=[], refresh=False)
+                            record = next(iter(records), None)
+                        if proof and record is None:
+                            with file_reads.read_budget(240):
+                                record = _retain_verified_export(endpoint, model, verified_export, proof,
+                                                                 conversation_id, message_id)
+                    if record is None:
+                        containers = list(dict.fromkeys(
+                            list(capture_state.get('containers') or []) +
+                            list(db.list_containers(conversation_id, endpoint.id, before=message['created_at']))
+                        ))
+                        if not containers:
+                            raise original_exc
+                        saved = db.get_saved_response(conversation_id, endpoint.id,
+                                                       message.get('metadata', {}).get('response_id'))
+                        response_containers = artifacts.references(saved or {})[0]
+                        # The current response's sandbox takes priority over older containers.
+                        container_id = response_containers[-1] if response_containers else containers[0]
+                        source, _ = _export_unpublished_sandbox_file(endpoint, model, container_id, path)
+                        errors = []
+                        records = artifacts.retain_sources(
+                            endpoint, [{**source, **expected}], GENERATED_DIR, conversation_id,
+                            download_generated_file, database=db, owner_id=message_id,
+                            errors=errors, refresh=False
                         )
-                    record = records[0]
+                        if not records:
+                            raise RuntimeError('Azure published the recovery file but the app could not save its bytes.')
+                        record = records[0]
                 except file_exports.FileExportError as export_exc:
                     if export_exc.pending_export:
+                        export = export_exc.pending_export
+                        if expected and any(export.get(key) != value for key, value in expected.items()):
+                            raise HTTPException(409, 'The new export differs from the original verified file.')
+                        try:
+                            with file_reads.read_budget(240):
+                                record = _retain_verified_export(endpoint, model, export, export_exc.response,
+                                                                 conversation_id, message_id)
+                        except file_exports.FileExportBlocked as blocked:
+                            raise HTTPException(409, str(blocked)) from blocked
+                        except Exception as read_exc:
+                            logger.warning('Verified file delivery failed: %s', type(read_exc).__name__)
+                            record = None
+                    else:
+                        raise HTTPException(410, str(export_exc))
+                    if record is None:
                         now = time.time()
                         state = dict(message.get('metadata', {}).get('file_capture') or {})
                         state.update(status='pending', endpoint_id=endpoint.id,
@@ -1389,7 +1495,10 @@ def recover_message_file(conversation_id: str, message_id: str, payload: FileRec
                             db.remember_response(conversation_id, message_id, endpoint.id, export_exc.response)
                         start_file_archive(db.get_message(message_id))
                         raise HTTPException(409, 'The export is waiting for a download ID. File saving will retry automatically.')
-                    raise HTTPException(410, str(export_exc))
+                except file_exports.FileExportBlocked as blocked:
+                    raise HTTPException(409, str(blocked)) from blocked
+                except file_exports.VerifiedReadError as read_exc:
+                    raise HTTPException(502, str(read_exc)) from read_exc
                 except Exception as export_exc:
                     logger.warning('Forced sandbox export failed for %s: %s', path, type(export_exc).__name__)
                     raise HTTPException(410, f'{original_exc} Forced export also failed: {export_exc}')
@@ -2274,13 +2383,15 @@ def _run_generation_job(
         # cfile/container_file_citation, do one small synchronous sidecar export.
         # The main generation remains durable/background; only this file handoff
         # uses the normal non-background Responses path.
-        linked_paths = artifacts.references(raw)[2]
+        visible_paths = artifacts.linked_paths(job.assistant_text)
+        linked_paths = artifacts.references(raw)[2] | visible_paths
         resolved_paths = {row.get('sandbox_path') for row in records if row.get('sandbox_path')}
         unresolved_paths = sorted(linked_paths - resolved_paths)
         containers = artifacts.references(raw)[0]
         if explicit_container_id and explicit_container_id not in containers:
             containers.insert(0, explicit_container_id)
         export_attempts = []
+        verified_exports = {}
 
         # A missing citation can still correspond to a provider-renamed cfile.
         # Because preflight created the container before the expensive response,
@@ -2349,6 +2460,8 @@ def _run_generation_job(
         if salvage_status and unresolved_paths and containers:
             with file_reads.read_budget(210, cancelled=lambda: job.cancel_event.is_set() or _shutting_down.is_set()):
                 for path in list(unresolved_paths):
+                    if file_reads.stopped():
+                        break
                     attempt = {'path': path, 'container_id': containers[-1]}
                     try:
                         source, export_response = _export_unpublished_sandbox_file(
@@ -2382,21 +2495,17 @@ def _run_generation_job(
                             if export_raw.get('id'):
                                 db.remember_response(job.conversation_id, job.user_message['id'],
                                                      endpoint.id, export_raw)
+                            if isinstance(exc, file_exports.FileExportError) and (
+                                    path in visible_paths or (status == 'completed' and not file_exports.export_is_blocked(raw))):
+                                verified_exports[path] = exc
                         file_errors.append(error)
                     export_attempts.append(attempt)
-        if export_attempts:
-            save_diagnostics({'file_export_recovery': export_attempts})
-
-        # If the completed answer promised paths that never materialized, give
-        # the same stored response one bounded chance to finish only file
-        # delivery while its Code Interpreter container is still alive. This
-        # fixes the important case where the model completed the substantive
-        # work but named a final ZIP/checkpoint before actually writing it.
-        repair_attempt = None
-        waiting_for_publication = {error.get('filename') for error in file_errors
-                                   if error.get('pending_export', {}).get('expected_sha256')}
-        repair_paths = [path for path in unresolved_paths if path not in waiting_for_publication]
-        if (status == 'completed' and repair_paths and containers
+        # Ask the original response to attach every unresolved file through the
+        # native file API before falling back to small, verified byte transfers.
+        blocked_paths = {attempt['path'] for attempt in export_attempts
+                         if attempt.get('reason') == 'export_blocked' or attempt.get('code') == 'content_filter'}
+        repair_paths = [path for path in unresolved_paths if path not in blocked_paths]
+        if (status == 'completed' and not file_exports.export_is_blocked(raw) and repair_paths and containers
                 and field(snapshot, 'id')):
             repair_attempt = {
                 'status': 'started',
@@ -2408,31 +2517,27 @@ def _run_generation_job(
             try:
                 with file_reads.read_budget(330, cancelled=lambda: job.cancel_event.is_set() or _shutting_down.is_set()):
                     repair_raw, repair_sources = _repair_missing_sandbox_files(
-                        endpoint, model, containers[-1], field(snapshot, 'id'), repair_paths
+                        endpoint, model, containers[-1], field(snapshot, 'id'), repair_paths,
+                        verified=file_exports.verified_by_path(e.pending_export for e in verified_exports.values())
                     )
-                    repair_response_id = field(repair_raw, 'id')
-                    if repair_response_id:
-                        db.remember_response(
-                            job.conversation_id, job.user_message['id'], endpoint.id, repair_raw
-                        )
-                    repair_containers, repair_citations, _ = artifacts.references(repair_raw)
-                    db.remember_containers(job.conversation_id, endpoint.id, repair_containers)
-                    if repair_citations or repair_sources:
-                        db.remember_file_sources(
-                            job.conversation_id, job.user_message['id'], endpoint.id,
-                            list({
-                                (row.get('container_id'), row.get('file_id')): row
-                                for row in [*repair_citations, *repair_sources]
-                                if row.get('file_id')
-                            }.values())
-                        )
+                repair_response_id = field(repair_raw, 'id')
+                if repair_response_id:
+                    db.remember_response(job.conversation_id, job.user_message['id'], endpoint.id, repair_raw)
+                    for path in repair_paths:
+                        if path in verified_exports:
+                            verified_exports[path].pending_export['publication_response_id'] = repair_response_id
+                db.remember_containers(job.conversation_id, endpoint.id, artifacts.references(repair_raw)[0])
+                with file_reads.read_budget(None, cancelled=lambda: job.cancel_event.is_set() or _shutting_down.is_set()):
                     repaired = artifacts.retain_sources(
                         endpoint, repair_sources, GENERATED_DIR, job.conversation_id,
                         download_generated_file, database=db, owner_id=job.user_message['id'],
                         errors=file_errors, refresh=False
                     )
                     records.extend(repaired)
-                    downloads.extend(generated_file_metadata(job.conversation_id, row) for row in repaired)
+                    for row in repaired:
+                        metadata = generated_file_metadata(job.conversation_id, row)
+                        downloads.append(metadata)
+                        job.publish({'type': 'file_available', 'file': metadata})
                 repaired_paths = {row.get('sandbox_path') for row in repaired if row.get('sandbox_path')}
                 unresolved_paths = [path for path in unresolved_paths if path not in repaired_paths]
                 repair_attempt.update(
@@ -2447,13 +2552,57 @@ def _run_generation_job(
                 # archive paths below remain authoritative for user-visible file
                 # errors, so a failed repair must not create a false warning when
                 # a later fallback saves the file successfully.
+                if isinstance(exc, file_exports.FileExportBlocked) or error_details(exc).get('code') == 'content_filter':
+                    blocked_paths.update(repair_paths)
+                    repair_attempt['blocked'] = True
                 repair_attempt.update(status='failed', error=type(exc).__name__, message=str(exc))
             save_diagnostics({'file_delivery_repair': repair_attempt})
 
+        if verified_exports:
+            # A visible checkpoint may be ready even if analysis later stops.
+            # Use only completed file-only exports with their own exact proof.
+            for attempt in sorted(export_attempts, key=lambda row: (row.get('pending_export') or {}).get('expected_bytes', 0)):
+                path = attempt['path']
+                export_error = verified_exports.get(path)
+                if path not in unresolved_paths:
+                    attempt['status'] = 'saved'
+                    continue
+                if export_error is None or path in blocked_paths:
+                    continue
+                if export_error.pending_export.get('expected_bytes', 0) > file_exports.MAX_INLINE_EXPORT_BYTES:
+                    attempt['verified_read'] = {'status': 'skipped', 'reason': 'export_limit',
+                                                'limit_bytes': file_exports.MAX_INLINE_EXPORT_BYTES}
+                    continue
+                if job.cancel_event.is_set() or _shutting_down.is_set():
+                    break
+                try:
+                    with file_reads.read_budget(240, cancelled=lambda: job.cancel_event.is_set() or _shutting_down.is_set()):
+                        record = _retain_verified_export(endpoint, model, export_error.pending_export,
+                                                         export_error.response, job.conversation_id, job.user_message['id'])
+                except Exception as exc:
+                    attempt['verified_read'] = {'status': 'failed', **{
+                        key: value for key, value in error_details(exc).items()
+                        if key in {'type', 'http_status', 'request_id', 'apim-request-id'}
+                    }}
+                    if isinstance(exc, file_exports.VerifiedReadError):
+                        attempt['verified_read']['reason'] = exc.reason
+                    continue
+                if record is None:
+                    continue
+                records.append(record)
+                metadata = generated_file_metadata(job.conversation_id, record)
+                downloads.append(metadata)
+                job.publish({'type': 'file_available', 'file': metadata})
+                unresolved_paths.remove(path)
+                attempt['verified_read'] = {'status': 'saved', 'size_bytes': record['size_bytes']}
+                attempt['status'] = 'saved'
+        if export_attempts:
+            save_diagnostics({'file_export_recovery': export_attempts})
+
         inputs = InputFileIndex([UPLOAD_DIR / row['stored_name'] for row in attachments + project_files])
         records, downloads = finish_file_capture(job, records, downloads, file_errors,
-                                                input_index=inputs, linked=artifacts.references(raw)[2])
-        requested = artifacts.references(raw)[2]
+                                                input_index=inputs, linked=linked_paths)
+        requested = linked_paths
         available_ids = {row['id'] for row in records if artifacts.local_file(GENERATED_DIR, row)}
         # Reused local files may belong to an earlier message and therefore
         # correctly be absent from the records being assigned to this message.
@@ -2475,9 +2624,16 @@ def _run_generation_job(
     def upload_progress(update):
         rows = diagnostics.setdefault("file_transfers", [])
         rows.append({"at": time.time(), **update})
-        save_diagnostics({"phase": "preparing_files", "file_transfers": rows[-200:],
+        phase = {"stage_file": "staging_files", "assemble_file": "assembling_files"}.get(
+            update.get("operation"), "preparing_files")
+        save_diagnostics({"phase": phase, "file_transfers": rows[-200:],
                           "active_transfer": update})
-        if update.get("parts"):
+        if phase in {"staging_files", "assembling_files"} and update["status"] in {"mounting", "assembling", "retrying"}:
+            action = {"staging_files": "Staging file", "assembling_files": "Reassembling file"}[phase]
+            if update["status"] == "retrying":
+                action = "Retrying assembly for file"
+            job.publish({"type": "status", "label": f"{action} {update['file_index']} of {update['file_count']}"})
+        elif update.get("parts"):
             label = f"Uploading files: part {update['part']} of {update['parts']}"
             if update.get("status") == "retrying":
                 label = "Retrying file transfer"
@@ -2560,27 +2716,35 @@ def _run_generation_job(
                 retained_generated_files,
                 on_progress=upload_progress, cancel_event=job.cancel_event,
             )
+            transfers = list(dict.fromkeys(item for _, file_id in named_provider_files
+                                           if (item := file_transfers.decode_transfer(file_id))))
+            input_loader_name = None
+            if transfers and not explicit_container_id and file_transfers.can_stage_inputs(provider_file_ids, transfers):
+                input_loader_name = f"chat-input-rebuild-{uuid.uuid4().hex}.py"
+            use_ci = payload.use_code_interpreter or bool(provider_file_ids or transfers)
             archive_member_counts = _large_archive_member_counts(attachments + project_files)
             save_diagnostics({
                 'active_transfer': None,
-                "code_interpreter": payload.use_code_interpreter or bool(provider_file_ids),
+                "code_interpreter": use_ci,
                 "files": {
                     "source_count": len(attachments) + len(project_files) + len(retained_generated_files),
-                    "provider_count": len(set(fid for token in provider_file_ids
-                        for fid in ((_decode_sharded_file(token) or {}).get("file_ids") or [token]))),
+                    "provider_count": len(set(provider_file_ids)),
+                    **({"transferred_file_count": len(transfers),
+                        "assembly_mode": "in_analysis" if input_loader_name else "before_analysis"} if transfers else {}),
                     "bundles": sum(bool(row.get("bundle_count")) for row, _ in named_provider_files),
                 },
                 "archive_member_counts": [
                     {"filename": name, "members": count}
                     for name, count in archive_member_counts
                 ],
-                "container_file_guard": {"provider_limit": 1000, "working_ceiling": 700},
+                "container_file_guard": {"provider_limit": 1000, "working_ceiling": file_transfers.WORKING_CONTAINER_FILES},
             })
             input_payload, previous_response_id = build_input_payload(
                 conversation=conversation,
                 payload=payload,
                 named_provider_files=named_provider_files,
                 allow_previous_response=not sandbox_restarted,
+                input_loader_name=input_loader_name,
             )
 
             if job.cancel_event.is_set():
@@ -2596,14 +2760,39 @@ def _run_generation_job(
                 )
                 return
 
-            use_ci = payload.use_code_interpreter or bool(provider_file_ids)
-            if explicit_container_id:
+            needs_preflight = not explicit_container_id and _needs_file_export_preflight(
+                payload, use_ci, has_input_files=bool(named_provider_files)
+            )
+            create_input_container = None
+            if transfers:
+                def create_input_container(client, **kwargs):
+                    return file_transfers.create_container(client, model, transfers,
+                                                           cancel_event=job.cancel_event, loader_name=input_loader_name,
+                                                           **kwargs)
+
+                status_label = "Staging uploaded files" if input_loader_name else "Reassembling uploaded files"
+                db.update_generation_job(job.id, status_label=status_label)
+                job.publish({"type": "status", "label": status_label})
+                save_diagnostics({"phase": "staging_files" if input_loader_name else "assembling_files"})
+                with make_client(endpoint) as client:
+                    if explicit_container_id:
+                        file_transfers.prepare_container(client, model, transfers, explicit_container_id,
+                                                         cancel_event=job.cancel_event, on_progress=upload_progress)
+                    else:
+                        container = create_input_container(
+                            client, name=f"chat-{job.id[:24]}", file_ids=provider_file_ids,
+                            memory_limit=payload.code_interpreter_memory_limit, on_progress=upload_progress)
+                        explicit_container_id = field(container, "id")
+                db.remember_containers(job.conversation_id, endpoint.id, [explicit_container_id])
+                save_diagnostics({"active_transfer": None})
+
+            if explicit_container_id and not needs_preflight:
                 file_baseline_ids = _container_file_ids(endpoint, explicit_container_id)
                 save_diagnostics({
                     "code_interpreter_container_id": explicit_container_id,
                     "file_baseline_count": len(file_baseline_ids),
                 })
-            elif _needs_file_export_preflight(payload, use_ci) or payload.fresh_code_interpreter:
+            elif needs_preflight:
                 db.update_generation_job(job.id, status_label="Testing file downloads")
                 job.publish({"type": "status", "label": "Testing Code Interpreter file downloads before long inference"})
                 save_diagnostics({"phase": "file_export_preflight"})
@@ -2611,6 +2800,7 @@ def _run_generation_job(
                     preflight = _preflight_code_interpreter_container(
                         endpoint, model, provider_file_ids, job.id,
                         payload.code_interpreter_memory_limit,
+                        **({"container_id": explicit_container_id} if explicit_container_id else {}),
                     )
                 except Exception as exc:
                     save_diagnostics({
@@ -2639,13 +2829,12 @@ def _run_generation_job(
                 instructions=combined_instructions(
                     conversation, payload, sandbox_restarted=sandbox_restarted,
                     archive_member_counts=archive_member_counts,
+                    input_loader_name=input_loader_name,
                 ),
                 reasoning_effort=payload.reasoning_effort,
                 verbosity=payload.verbosity,
                 max_output_tokens=payload.max_output_tokens,
-                use_code_interpreter=(
-                    payload.use_code_interpreter or bool(provider_file_ids)
-                ),
+                use_code_interpreter=use_ci,
                 provider_file_ids=provider_file_ids,
                 use_web_search=payload.use_web_search,
                 research_depth=payload.research_depth,
@@ -2655,6 +2844,7 @@ def _run_generation_job(
                 on_diagnostics=save_diagnostics,
                 container_id=explicit_container_id,
                 code_interpreter_memory_limit=payload.code_interpreter_memory_limit,
+                **({"create_input_container": create_input_container} if create_input_container else {}),
             )
         if explicit_container_id:
             capture.observe({'type': 'code_interpreter_call', 'container_id': explicit_container_id})
@@ -2956,9 +3146,12 @@ def _run_generation_job(
         if provider_status == "incomplete":
             notice = failure_message(snapshot)
         elif provider_stream is None and not submitted:
-            notice = (f"File preparation failed: {exc}" if diagnostics.get("phase") == "preparing_files"
+            notice = (f"File preparation failed: {exc}" if diagnostics.get("phase") in {
+                          "preparing_files", "assembling_files", "staging_files"}
                       else f"Request preparation failed: {exc}")
-            notice += " No model generation was submitted. Your local files and completed upload parts are saved."
+            notice += (" Your message was not submitted for analysis." if diagnostics.get("phase") in
+                       {"assembling_files", "staging_files", "preflight_failed"} else " No model generation was submitted.")
+            notice += " Your local files and completed uploads are saved."
         elif provider_status in {"queued", "in_progress", "unknown"}:
             notice += " The Azure outcome is unconfirmed; a new generation was not submitted automatically."
         response_id = field(snapshot, "id") or diagnostics.get("response_id")

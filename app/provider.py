@@ -1,23 +1,21 @@
 from __future__ import annotations
 
-import base64
 import hashlib
-import json
 import logging
 import os
-import re
 import tempfile
 import zipfile
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, BinaryIO, Iterable
 from urllib.parse import unquote
 
 import httpx
 
 from .config import EndpointConfig, ModelConfig
+from . import file_transfers
 from .file_bundles import MAX_CONTAINER_FILES
 from .response_stream import ResumableResponseStream
-from .upload_session import UploadSession, REASSEMBLE_SOURCE
+from .upload_session import UploadSession
 
 # Azure's Responses API has two different file paths:
 #
@@ -111,136 +109,8 @@ CONTEXT_STUFFING_EXTENSIONS = {
 }
 
 
-def _positive_mb_env(name: str, default_mb: int) -> int:
-    try:
-        return max(1, int(os.environ.get(name, str(default_mb)))) * 1024 * 1024
-    except ValueError:
-        return default_mb * 1024 * 1024
-
-
-# Azure's normal Files API accepts ZIPs for Code Interpreter, but very large
-# multipart/form-data uploads can hit an upstream timeout. Split large
-# Code-Interpreter-only files into small, independently valid ZIP transport
-# shards and expand their cached IDs when building the response request.
-LARGE_FILE_SHARD_THRESHOLD_BYTES = _positive_mb_env(
-    "APP_LARGE_FILE_SHARD_THRESHOLD_MB", 32
-)
-LARGE_FILE_SHARD_BYTES = _positive_mb_env("APP_LARGE_FILE_SHARD_MB", 16)
-SHARDED_FILE_PREFIX = "chat-shards-v1:"
-SHARD_MANIFEST_NAME = "README_REASSEMBLE_FIRST.txt"
-
-
-def _encode_sharded_file(*, original_name: str, file_ids: list[str], shard_names: list[str], **metadata) -> str:
-    payload = json.dumps(
-        {"original_name": original_name, "file_ids": file_ids, "shard_names": shard_names, **metadata},
-        separators=(",", ":"),
-        ensure_ascii=True,
-    ).encode("utf-8")
-    token = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
-    return SHARDED_FILE_PREFIX + token
-
-
-def _decode_sharded_file(value: str) -> dict[str, Any] | None:
-    if not isinstance(value, str) or not value.startswith(SHARDED_FILE_PREFIX):
-        return None
-    token = value[len(SHARDED_FILE_PREFIX):]
-    try:
-        token += "=" * (-len(token) % 4)
-        payload = json.loads(base64.urlsafe_b64decode(token.encode("ascii")).decode("utf-8"))
-    except Exception:
-        return None
-    if not isinstance(payload, dict):
-        return None
-    ids = payload.get("file_ids")
-    names = payload.get("shard_names")
-    original = payload.get("original_name")
-    if not isinstance(ids, list) or not ids or not all(isinstance(x, str) and x for x in ids):
-        return None
-    if not isinstance(names, list) or len(names) != len(ids) or not all(isinstance(x, str) and x for x in names):
-        return None
-    if not isinstance(original, str) or not original:
-        return None
-    return {**payload, "original_name": original, "file_ids": ids, "shard_names": names}
-
-
-def _standard_file_upload(client: Any, file_value: Any, filename: str) -> Any:
-    return client.files.create(file=(filename, file_value), purpose="assistants")
-
-
-def _upload_file_as_shards(client, file_path, original_name, *, session=None, endpoint=None):
-    session = session or UploadSession()
-    safe_name = original_name.replace("\\", "/").rsplit("/", 1)[-1] or "attachment.bin"
-    if safe_name in {".", ".."}:
-        raise ValueError("Invalid attachment filename")
-    size = file_path.stat().st_size
-    digest = hashlib.sha256()
-    with file_path.open("rb") as source:
-        for block in iter(lambda: source.read(1024 * 1024), b""):
-            session.check()
-            digest.update(block)
-    checksum = digest.hexdigest()
-    signature = hashlib.sha256(
-        f"transport-v2\0{checksum}\0{safe_name}\0{LARGE_FILE_SHARD_BYTES}".encode()
-    ).hexdigest()[:24]
-    scope = f"{getattr(endpoint, 'id', '')}\0{getattr(endpoint, 'base_url', '')}"
-    cache_key = hashlib.sha256(f"{scope}\0{signature}".encode()).hexdigest()
-    with session.lock(cache_key):
-        checkpoint = session.read(cache_key)
-        count = (size + LARGE_FILE_SHARD_BYTES - 1) // LARGE_FILE_SHARD_BYTES
-        if count > MAX_CONTAINER_FILES:
-            raise ValueError("This attachment exceeds the 50-file transport limit. Its local copy is intact.")
-        names = [f"transport-{signature}-{i + 1:03d}.zip" for i in range(count)]
-        uploaded_ids = []
-        verify = hashlib.sha256()
-        with file_path.open("rb") as source:
-            for index, shard_name in enumerate(names):
-                session.check()
-                chunk = source.read(LARGE_FILE_SHARD_BYTES)
-                verify.update(chunk)
-                part_key = str(index)
-                file_id = checkpoint.get("parts", {}).get(part_key)
-                if file_id:
-                    # An expired or deleted upload can be rebuilt from local bytes.
-                    retrieve = getattr(client.files, "retrieve", None)
-                    if callable(retrieve):
-                        try:
-                            retrieve(file_id)
-                        except Exception as error:
-                            if getattr(error, "status_code", None) == 404:
-                                file_id = None
-                            else:
-                                raise
-                if not file_id:
-                    manifest = {"transfer_id": signature, "original_name": safe_name,
-                                "sha256": checksum, "size_bytes": size,
-                                "part_count": count, "part_index": index}
-                    with tempfile.SpooledTemporaryFile(max_size=LARGE_FILE_SHARD_BYTES + 1024 * 1024) as archive:
-                        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as bundle:
-                            bundle.writestr("transport.json", json.dumps(manifest))
-                            bundle.writestr("reassemble.py", REASSEMBLE_SOURCE)
-                            bundle.writestr(SHARD_MANIFEST_NAME,
-                                "Read transport.json. Load reassemble.py with Python and call "
-                                "reassemble(transfer_id) to reconstruct and verify the original file. "
-                                "All transport parts must be present in /mnt/data.")
-                            bundle.writestr("payload.bin", chunk)
-                        part_size = archive.tell()
-                        uploaded = session.send(
-                            lambda: _standard_file_upload(client, archive, shard_name), archive,
-                            part=index + 1, parts=count, size_bytes=part_size)
-                    file_id = _value(uploaded, "id")
-                    if not file_id:
-                        raise RuntimeError("Azure returned no file ID for an uploaded part")
-                    checkpoint.setdefault("parts", {})[part_key] = str(file_id)
-                    session.write(cache_key, checkpoint)
-                else:
-                    session.on_progress({"operation": "file_upload", "status": "cached",
-                                         "part": index + 1, "parts": count, "part_bytes": len(chunk)})
-                uploaded_ids.append(str(file_id))
-            if source.read(1) or verify.hexdigest() != checksum:
-                raise ValueError("The attachment changed during upload. Its local copy is intact.")
-        return _encode_sharded_file(original_name=safe_name, file_ids=uploaded_ids,
-                                   shard_names=names, transfer_id=signature,
-                                   sha256=checksum, size_bytes=size)
+MAX_FILE_BYTES = file_transfers.MAX_FILE_BYTES
+SHARDED_FILE_PREFIX = file_transfers.SHARDED_FILE_PREFIX
 
 
 def supports_context_stuffing(filename: str) -> bool:
@@ -268,12 +138,30 @@ def _without_retries(client: Any) -> Any:
     """
     with_options = getattr(client, "with_options", None)
     if callable(with_options):
-        return with_options(max_retries=0, timeout=httpx.Timeout(120.0, connect=15.0))
+        return with_options(max_retries=0)
     return client
 
 
 def _value(value: Any, name: str) -> Any:
     return value.get(name) if isinstance(value, dict) else getattr(value, name, None)
+
+
+def _upload_bytes(client: Any, endpoint: EndpointConfig, session: UploadSession,
+                  handle: BinaryIO, filename: str, size: int) -> str:
+    can_split = size > file_transfers.PART_BYTES
+    try:
+        uploaded = session.send(
+            lambda: client.files.create(file=(filename, handle), purpose="assistants"),
+            handle, size_bytes=size, fallback_to_parts=can_split,
+        )
+    except Exception as exc:
+        if not can_split or not session.can_retry_as_parts(exc):
+            raise
+        return file_transfers.upload_parts(client, endpoint, session, handle, filename, size)
+    file_id = _value(uploaded, "id")
+    if not file_id:
+        raise RuntimeError(f"Azure returned no file ID for {filename}")
+    return str(file_id)
 
 
 def upload_file(
@@ -282,38 +170,21 @@ def upload_file(
     original_name: str,
     *, cache_dir=None, on_progress=None, cancel_event=None,
 ) -> str:
-    session = UploadSession(cache_dir, on_progress, cancel_event)
+    session = UploadSession(cache_dir=cache_dir, on_progress=on_progress, cancel_event=cancel_event)
     session.check()
+    size = file_path.stat().st_size
+    if size > MAX_FILE_BYTES:
+        raise ValueError(f"{original_name} exceeds the 512 MB file upload limit. Its local copy is intact.")
     client = make_client(endpoint)
-    upload_client = _without_retries(client)
     try:
-        # Sharding is only for files that are supplied to Code Interpreter, not
-        # files that must be passed as a direct input_file to the model.
-        if (
-            file_path.stat().st_size >= LARGE_FILE_SHARD_THRESHOLD_BYTES
-            and not supports_context_stuffing(original_name)
-        ):
-            return _upload_file_as_shards(upload_client, file_path, original_name, session=session, endpoint=endpoint)
-
+        upload_client = _without_retries(client)
         try:
             with file_path.open("rb") as handle:
-                uploaded = session.send(lambda: _standard_file_upload(upload_client, handle, original_name),
-                                        handle, size_bytes=file_path.stat().st_size)
+                return _upload_bytes(upload_client, endpoint, session, handle, original_name, size)
         except Exception as exc:
-            if (not _is_invalid_extension_error(exc) and session.transient(exc)
-                    and file_path.stat().st_size >= LARGE_FILE_SHARD_THRESHOLD_BYTES):
-                return _upload_file_as_shards(upload_client, file_path, original_name, session=session, endpoint=endpoint)
             if not _is_invalid_extension_error(exc):
                 raise
-            uploaded = _upload_file_as_archive(
-                upload_client,
-                file_path,
-                original_name,
-            )
-        file_id = _value(uploaded, "id")
-        if not file_id:
-            raise RuntimeError(f"Azure returned no file ID for {original_name}")
-        return str(file_id)
+            return _upload_file_as_archive(upload_client, endpoint, session, file_path, original_name)
     finally:
         close = getattr(client, "close", None)
         if callable(close):
@@ -329,6 +200,8 @@ def _is_invalid_extension_error(exc: Exception) -> bool:
 
 def _upload_file_as_archive(
     client: Any,
+    endpoint: EndpointConfig,
+    session: UploadSession,
     file_path: Path,
     original_name: str,
 ) -> Any:
@@ -342,11 +215,10 @@ def _upload_file_as_archive(
             allowZip64=True,
         ) as bundle:
             bundle.write(file_path, arcname=safe_name)
-        archive.seek(0)
-        return client.files.create(
-            file=(f"{safe_name}.zip", archive),
-            purpose="assistants",
-        )
+        size = archive.tell()
+        if size > MAX_FILE_BYTES:
+            raise ValueError("The ZIP wrapper exceeds the 512 MB file upload limit. The local file is intact.")
+        return _upload_bytes(client, endpoint, session, archive, f"{safe_name}.zip", size)
 
 
 def build_history_input(messages: Iterable[dict[str, Any]]) -> list[dict[str, str]]:
@@ -426,29 +298,6 @@ def build_response_arguments(
     container_id: str | None = None,
     code_interpreter_memory_limit: str = "4g",
 ) -> dict[str, Any]:
-    expanded_provider_file_ids: list[str] = []
-    sharded_files: list[dict[str, Any]] = []
-    for provider_file_id in provider_file_ids:
-        shard = _decode_sharded_file(provider_file_id)
-        if shard is None:
-            expanded_provider_file_ids.append(provider_file_id)
-        else:
-            expanded_provider_file_ids.extend(shard["file_ids"])
-            sharded_files.append(shard)
-
-    if sharded_files:
-        names = ", ".join(repr(item["original_name"]) for item in sharded_files)
-        transport_note = (
-            "Some attached files were transport-sharded because they were too large for one reliable upload: "
-            + names
-            + ". In Code Interpreter, inspect README_REASSEMBLE_FIRST.txt inside the corresponding shard ZIPs "
-              "and reconstruct each original file before using it. The shard payloads are byte slices of the original file."
-              " For parts with transport.json, read its transfer_id and load the included reassemble.py "
-              "with exec(archive.read('reassemble.py'), namespace), then call namespace['reassemble'](transfer_id). "
-              "This verifies the size and SHA-256 of the original. Keep all parts together in /mnt/data."
-        )
-        instructions = (instructions.strip() + "\n\n" + transport_note).strip()
-
     arguments: dict[str, Any] = {
         "model": model.deployment,
         "input": input_payload,
@@ -470,7 +319,7 @@ def build_response_arguments(
 
     tools: list[dict[str, Any]] = []
     if use_code_interpreter:
-        provider_file_ids = list(dict.fromkeys(expanded_provider_file_ids))
+        provider_file_ids = list(dict.fromkeys(provider_file_ids))
         if len(provider_file_ids) > MAX_CONTAINER_FILES:
             raise ValueError("Code Interpreter accepts at most 50 file IDs. Bundle the files before submitting.")
         if code_interpreter_memory_limit not in {"1g", "4g", "16g", "64g"}:
@@ -584,6 +433,7 @@ def stream_response(
     on_diagnostics: Any = None,
     container_id: str | None = None,
     code_interpreter_memory_limit: str = "4g",
+    create_input_container: Any = None,
 ) -> Any:
     client = make_client(endpoint)
     arguments = build_response_arguments(
@@ -604,17 +454,11 @@ def stream_response(
         container_id=container_id,
         code_interpreter_memory_limit=code_interpreter_memory_limit,
     )
-    expanded_seed_file_ids: list[str] = []
-    for token in provider_file_ids:
-        shard = _decode_sharded_file(token)
-        if shard is None:
-            expanded_seed_file_ids.append(token)
-        else:
-            expanded_seed_file_ids.extend(shard["file_ids"])
     return ResumableResponseStream(
         client, arguments, on_diagnostics,
-        seed_file_ids=list(dict.fromkeys(expanded_seed_file_ids)),
+        seed_file_ids=list(dict.fromkeys(provider_file_ids)),
         code_interpreter_memory_limit=code_interpreter_memory_limit,
+        create_input_container=create_input_container,
     )
 
 def extract_generated_files(

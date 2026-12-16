@@ -34,7 +34,7 @@ FINAL = {'id': 'resp-running', 'object': 'response', 'created_at': 1, 'status': 
          'status': 'completed', 'content': [{'type': 'output_text', 'text': TEXT, 'annotations': [CITATION]}]}],
          'usage': {'input_tokens': 10, 'output_tokens': 20, 'total_tokens': 30}}
 requests = []
-background_created = False
+response_created = False
 response_gets = 0
 late_ready = False
 WORKSPACE = {f'input-{i}.csv': f'value\n{i}\n'.encode() for i in range(50)}
@@ -57,7 +57,7 @@ class EventStream(httpx.SyncByteStream):
 
 
 def handler(request):
-    global background_created, response_gets
+    global response_created, response_gets
     row = {'method': request.method, 'path': request.url.path}
     requests.append(row)
     path = request.url.path
@@ -86,9 +86,10 @@ def handler(request):
             ]
             data = ''.join('data: ' + json.dumps(event) + '\n\n' for event in events).encode()
             return httpx.Response(200, content=data, headers={'content-type': 'text/event-stream'})
-        background_created = bool(body.get('background'))
+        response_created = True
         response_gets = 0
-        assert body['background'] and body['store'] and body['stream']
+        uses_files = any(tool['type'] == 'code_interpreter' for tool in body.get('tools', []))
+        assert body['background'] == (not uses_files) and body['store'] and body['stream']
         return httpx.Response(200, headers={'content-type': 'text/event-stream', 'apim-request-id': 'fixture-request'}, stream=EventStream())
     if path.endswith('/responses/resp-link'):
         if os.environ.get('FIXTURE_CITATION_ONLY') == '1':
@@ -102,7 +103,7 @@ def handler(request):
             row['stream'] = True
             return httpx.Response(200, headers={'content-type': 'text/event-stream',
                 'apim-request-id': 'fixture-resume'}, stream=EventStream())
-        if background_created and request.url.params.get('stream') != 'true':
+        if response_created:
             if os.environ.get('FIXTURE_STALL') == '1':
                 return httpx.Response(200, json={**FINAL, 'status': 'in_progress', 'output': [CODE]})
             if response_gets == 1:

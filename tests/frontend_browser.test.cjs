@@ -526,6 +526,36 @@ test("uncited sandbox links recover through the UI and download actual bytes", a
   assert.equal(recoveryCalls, 1, "Subsequent clicks should use the retained file URL");
 });
 
+test("File status retries a verified export and refreshes to the saved download", async () => {
+  let saved = false;
+  const sandbox_path = "/mnt/data/result.csv";
+  const download = { id: "saved", filename: "result.csv", sandbox_path, url: "/test-download.csv" };
+  await page.route("**/api/conversations/a/messages/answer/files/status", route => route.fulfill({ json: {
+    local_file_count: Number(saved), requested_count: 1, saved_requested_count: Number(saved),
+    linked_files: [{ sandbox_path, status: saved ? "saved" : "verified_unpublished",
+      download: saved ? download : null, candidates: [] }],
+  } }));
+  await page.route("**/api/conversations/a/messages/answer/files/recover", route => {
+    assert.deepEqual(route.request().postDataJSON(), { sandbox_path });
+    saved = true;
+    return route.fulfill({ json: download });
+  });
+  await page.evaluate(path => {
+    state.activeConversation.messages = [{ id: "answer", role: "assistant", content: `[Checkpoint](sandbox:${path})`,
+      metadata: { file_capture: { status: "unavailable" }, file_errors: [{ filename: path }] } }];
+    renderMessages(state.activeConversation.messages);
+  }, sandbox_path);
+  const status = page.locator(".file-status");
+  await status.locator("summary").click();
+  const retry = status.getByRole("link", { name: "Retry download" });
+  await retry.waitFor();
+  const downloading = page.waitForEvent("download");
+  await retry.click();
+  assert.equal((await readFile(await (await downloading).path())).toString(), "value\n42\n");
+  await status.getByRole("link", { name: "Download result.csv" }).waitFor();
+  assert.equal(await retry.count(), 0);
+});
+
 test("many extracted inputs stay collapsed while an output download remains visible", async () => {
   const files = Array.from({ length: 50 }, (_, i) => ({ id: `input-${i}`, filename: `input-${i}.csv`,
     kind: 'input_copy', url: '/test-download.csv' }));

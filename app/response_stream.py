@@ -187,8 +187,10 @@ class ResumableResponseStream:
     def __init__(self, client: Any, arguments: dict[str, Any],
                  on_diagnostics: Callable[[dict[str, Any]], None] | None = None, *,
                  seed_file_ids: list[str] | None = None,
-                 code_interpreter_memory_limit: str = "4g") -> None:
+                 code_interpreter_memory_limit: str = "4g",
+                 create_input_container: Callable[..., Any] | None = None) -> None:
         self.client = client
+        self.create_input_container = create_input_container
         self.base_arguments = dict(arguments)
         self._include = list(arguments.get("include") or [])
         self._pending_arguments: dict[str, Any] | None = dict(arguments)
@@ -698,7 +700,11 @@ class ResumableResponseStream:
         }
         if self.seed_file_ids:
             create_kwargs["file_ids"] = list(self.seed_file_ids)
-        created = client.containers.create(**create_kwargs)
+        if self.create_input_container:
+            create_kwargs.setdefault("file_ids", [])
+            created = self.create_input_container(client, **create_kwargs)
+        else:
+            created = client.containers.create(**create_kwargs)
         fresh_id = str(field(created, "id", "") or "")
         if not fresh_id:
             raise RuntimeError("Azure created no fresh Code Interpreter container for recovery.")

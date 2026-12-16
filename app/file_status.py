@@ -1,7 +1,7 @@
 """Local, conversation-scoped evidence for requested download links."""
 from pathlib import Path
 
-from . import artifacts
+from . import artifacts, file_exports
 
 
 def snapshot(database, directory, message):
@@ -9,6 +9,7 @@ def snapshot(database, directory, message):
     metadata = message.get('metadata', {})
     capture = metadata.get('file_capture') or {}
     paths = artifacts.linked_paths(message.get('content', '')) | set(capture.get('paths', []))
+    verified_exports = file_exports.verified_by_path(capture.get('exports', []))
     endpoint = capture.get('endpoint_id') or metadata.get('endpoint_id')
     records = database.list_generated_files_through(chat, message['id'])
     available = {row['id']: row for row in records if artifacts.local_file(directory, row)}
@@ -42,7 +43,8 @@ def snapshot(database, directory, message):
                       Path(row.get('sandbox_path') or row['original_name']).name == Path(path).name]
         error = capture.get('unresolved_errors', {}).get(path, {})
         status = ('saved' if chosen else 'ambiguous' if exact else
-                  'download_pending' if references else 'unmatched')
+                  'download_pending' if references else
+                  'verified_unpublished' if path in verified_exports else 'unmatched')
         linked.append({'sandbox_path': path, 'filename': Path(path).name, 'status': status,
                        'source_count': len(references),
                        'error_type': error.get('type'), 'http_status': error.get('http_status'),

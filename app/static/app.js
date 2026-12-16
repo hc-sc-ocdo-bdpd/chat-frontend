@@ -1738,6 +1738,7 @@ el.messages.addEventListener("click", async (event) => {
     delete link.dataset.sourceUrl;
     status.textContent = " Saved. Downloading…";
     link.click();
+    row.querySelector('.file-status[open] > button')?.click();
   } catch (error) {
     status.textContent = ` ${error.message} Click the link to retry.`;
   } finally {
@@ -2875,6 +2876,7 @@ function fileStatusElement(message, conversationId) {
           saved: 'Saved locally.',
           ambiguous: 'More than one saved file matches this path. Inspect the versions below.',
           download_pending: 'The provider supplied a file ID, but a local copy is not available yet.',
+          verified_unpublished: 'Code Interpreter verified this file. You can retry saving it locally.',
           unmatched: 'No saved file or provider file ID matches this link. This does not establish whether the file existed in the sandbox.',
         }[file.status] || 'Status unavailable.';
         if (file.http_status) description.textContent += ` Provider HTTP status: ${file.http_status}.`;
@@ -2889,7 +2891,19 @@ function fileStatusElement(message, conversationId) {
             : `Download ${download.filename}`;
           item.appendChild(link);
         };
-        if (file.download) addDownload(file.download, false);
+        if (file.download) {
+          addDownload(file.download, false);
+        } else {
+          const messageLinks = details.closest('.message-row')?.querySelectorAll('a[data-sandbox-path]') || [];
+          if ([...messageLinks].some(link => link.dataset.sandboxPath === file.sandbox_path)) {
+            const retry = document.createElement('a');
+            retry.className = 'message-action';
+            retry.href = '#';
+            retry.dataset.sandboxPath = file.sandbox_path;
+            retry.textContent = 'Retry download';
+            item.appendChild(retry);
+          }
+        }
         if (file.candidates.length) {
           const note = document.createElement('p');
           note.textContent = 'Saved candidates with this filename. These have not been substituted for the requested file:';
@@ -2935,7 +2949,7 @@ async function refreshFileSaves() {
     const replacement = messageElement(message);
     replacement.querySelectorAll("details").forEach((details, index) => { details.open = opened[index] || false; });
     const inspection = row.querySelector('.file-status');
-    if (inspection) replacement.querySelector('.file-status')?.replaceWith(inspection);
+    if (inspection && !changed) replacement.querySelector('.file-status')?.replaceWith(inspection);
     clearMathTypeset(row);
     row.replaceWith(replacement);
     el.messages.scrollTop = followLatest ? el.messages.scrollHeight : top + (above ? replacement.offsetHeight - height : 0);

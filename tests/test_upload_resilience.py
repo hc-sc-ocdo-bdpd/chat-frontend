@@ -1,7 +1,8 @@
+import contextlib
 import io
 import json
 import threading
-import zipfile
+from email.parser import BytesParser
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -9,68 +10,10 @@ import httpx
 import pytest
 from openai import OpenAI
 
-from app import provider
-from app.upload_session import REASSEMBLE_SOURCE, UploadSession, UploadInterrupted
-from app.file_bundles import plan_files
+from app import file_transfers, provider
+from app.upload_session import UploadSession, UploadInterrupted
 from app.response_stream import ResumableResponseStream
-from test_file_bundles import source_files
-from test_large_upload import FakeClient
 from test_response_recovery import app_client, response
-
-
-def setup_parts(monkeypatch, client):
-    monkeypatch.setattr(provider, "LARGE_FILE_SHARD_THRESHOLD_BYTES", 40)
-    monkeypatch.setattr(provider, "LARGE_FILE_SHARD_BYTES", 32)
-    monkeypatch.setattr(provider, "make_client", lambda endpoint: client)
-
-
-def test_interrupted_upload_resumes_and_reconstructs_with_exact_hash(tmp_path, monkeypatch):
-    client = FakeClient()
-    setup_parts(monkeypatch, client)
-    source = tmp_path / "project.zip"
-    source.write_bytes(bytes(range(200)))
-    cache = tmp_path / "cache"
-    endpoint = SimpleNamespace(id="test", base_url="https://endpoint.invalid/")
-    original = client.files.create
-    def fail_third(**kwargs):
-        if len(client.files.created) == 2:
-            raise RuntimeError("Disconnected")
-        return original(**kwargs)
-    client.files.create = fail_third
-    with pytest.raises(RuntimeError):
-        provider.upload_file(endpoint, source, source.name, cache_dir=cache)
-    assert len(client.files.created) == 2
-    client.files.create = original
-    token = provider.upload_file(endpoint, source, source.name, cache_dir=cache)
-    assert len(client.files.created) == 7  # First two parts were not posted again.
-    metadata = provider._decode_sharded_file(token)
-    container = tmp_path / "container"
-    container.mkdir()
-    for number, (name, content, purpose) in enumerate(client.files.created):
-        # Azure can prepend a different file ID to each part's filename.
-        (container / (f"assistant-{number}-" + name)).write_bytes(content)
-    namespace = {}
-    exec(REASSEMBLE_SOURCE, namespace)
-    recovered = namespace["reassemble"](metadata["transfer_id"], str(container))
-    assert recovered.read_bytes() == source.read_bytes()
-    (container / ("assistant-0-" + client.files.created[0][0])).unlink()
-    with pytest.raises(FileNotFoundError, match="Missing transport part"):
-        namespace["reassemble"](metadata["transfer_id"], str(container))
-    assert recovered.read_bytes() == source.read_bytes()  # No partial overwrite.
-
-
-def test_corrupt_transport_cannot_overwrite_reconstructed_file(tmp_path):
-    namespace = {}
-    exec(REASSEMBLE_SOURCE, namespace)
-    manifest = dict(transfer_id="abc", original_name="project.zip", sha256="incorrect",
-                    size_bytes=3, part_count=1, part_index=0)
-    with zipfile.ZipFile(tmp_path / "part.zip", "w") as archive:
-        archive.writestr("transport.json", json.dumps(manifest))
-        archive.writestr("payload.bin", b"bad")
-    (tmp_path / "project.zip").write_bytes(b"existing")
-    with pytest.raises(ValueError, match="SHA-256"):
-        namespace["reassemble"]("abc", str(tmp_path))
-    assert (tmp_path / "project.zip").read_bytes() == b"existing"
 
 
 def test_file_post_retries_rewind_body_and_report_azure_request_id(monkeypatch):
@@ -102,52 +45,243 @@ def test_cancel_stops_upload_before_another_post():
         session.send(lambda: pytest.fail("unexpected POST"), io.BytesIO(b"a"))
 
 
-def test_planner_counts_transport_parts_not_only_local_files(tmp_path):
-    sources = source_files(tmp_path, 45, kind="attachment")
-    def slots(item):
-        if isinstance(item, list):
-            return 20
-        return 12 if item == sources[0] else 1
-    planned = plan_files(sources, slot_cost=slots)
-    assert sum(slots(item) for item in planned) <= 50
-    assert [source for item in planned for source in (item if isinstance(item, list) else [item])] == sources
+def _sdk_client(endpoint, handler):
+    return OpenAI(api_key=endpoint.api_key, base_url=endpoint.base_url, max_retries=0,
+                  http_client=httpx.Client(transport=httpx.MockTransport(handler)))
 
 
-def test_upload_failure_never_submits_model_and_diagnostics_identify_stage(app_client, monkeypatch):
+def _multipart_file(request):
+    body = f"Content-Type: {request.headers['content-type']}\r\n\r\n".encode() + request.content
+    message = BytesParser().parsebytes(body)
+    part = next(p for p in message.walk() if p.get_param("name", header="content-disposition") == "file")
+    return part.get_filename(), part.get_payload(decode=True)
+
+
+def _file_result(file_id, name, data):
+    return {"id": file_id, "object": "file", "filename": name, "bytes": len(data),
+            "created_at": 1, "purpose": "assistants"}
+
+
+@pytest.mark.parametrize("ordinary_count, upload_status, assembly", [
+    (5, 500, "normal"), (49, 408, "normal"), (0, 408, "bad_part"),
+    (0, 408, "late_logs"), (0, 408, "missing_logs"), (0, 408, "missing_part"),
+    (0, 408, "content_filter"), (49, 408, "staged"),
+])
+def test_large_file_is_verified_before_use(app_client, monkeypatch, tmp_path, ordinary_count, upload_status, assembly):
     main, client = app_client
-    conversation = client.post("/api/conversations", json={}).json()
-    attachment = client.post(f"/api/conversations/{conversation['id']}/attachments",
-                             files={"files": ("data.zip", b"archive", "application/zip")})
-    assert attachment.status_code == 200
-    requests = []
-    def handler(request):
-        requests.append(request.url.path)
-        return httpx.Response(408, json={"error": {"code": "Timeout", "message": "Timed out"}},
-                              headers={"apim-request-id": "file-request"})
-    def make_client(endpoint):
-        return OpenAI(api_key="test", base_url="https://example.invalid/v1/",
-                      http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    staged = assembly == "staged"
+    if not staged:
+        monkeypatch.setattr(file_transfers, "WORKING_CONTAINER_FILES", 1)
+    monkeypatch.setattr(main, "FILE_EXPORT_PREFLIGHT_MODE", "off")
+    monkeypatch.setattr(file_transfers, "PART_BYTES", 10)
+    archive_name = "dataset.zip"
+    data = b"the exact bytes of the input archive"
+    chat_id = client.post("/api/conversations", json={}).json()["id"]
+    inputs = [("files", (f"input-{index}.zip", b"short", "application/zip")) for index in range(ordinary_count)]
+    inputs.append(("files", (archive_name, data, "application/zip")))
+    response_upload = client.post(f"/api/conversations/{chat_id}/attachments", files=inputs)
+    assert response_upload.status_code == 200
+    rows = response_upload.json()
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    requests, seed_lists, copied, file_objects = [], [], [], {}
+    mounts = {}
+    loaders = []
+    responses = []
+    stored_preparations = {}
+    omitted_mounts = set()
+
+    def mount(file_id):
+        name, content = file_objects[file_id]
+        path = sandbox / f"{file_id}-{name}"
+        if assembly == "missing_part" and name.endswith("-002.zip") and file_id not in omitted_mounts:
+            omitted_mounts.add(file_id)
+        else:
+            path.write_bytes(content)
+        row = {"id": "cfile-" + file_id, "object": "container.file", "container_id": "cntr-test",
+               "created_at": 1, "bytes": len(content), "path": "/mnt/data/" + path.name, "source": "user"}
+        mounts[row["id"]] = (path, row)
+        return row
+
+    for index, row in enumerate(rows[:-1]):
+        file_id = f"file-input-{index}"
+        main.db.set_provider_file(row["id"], "azure-openai", file_id)
+        file_objects[file_id] = (row["original_name"], b"short")
+
+    def handle(req):
+        assert req.url.host == "example-resource.openai.azure.com"
+        path = req.url.path
+        requests.append((req.method, path))
+        if path == "/openai/v1/files" and req.method == "POST":
+            name, body = _multipart_file(req)
+            if name == archive_name:
+                assert body == data
+                return httpx.Response(upload_status, json={"error": {"code": "Timeout", "message": "Timed out"}},
+                                      headers={"apim-request-id": "whole-file-timeout"})
+            assert name.startswith("transport-") and name.endswith(".zip")
+            file_id = f"file-part-{len(file_objects)}"
+            file_objects[file_id] = (name, b"corrupt" if assembly == "bad_part" else body)
+            return httpx.Response(200, json=_file_result(file_id, name, body))
+        if path == "/openai/v1/containers" and req.method == "POST":
+            args = json.loads(req.content)
+            seed_lists.append(args["file_ids"])
+            assert len(args["file_ids"]) <= 50
+            for file_id in args["file_ids"]:
+                mount(file_id)
+            return httpx.Response(200, json={"id": "cntr-test", "object": "container", "name": args["name"],
+                                              "created_at": 1, "status": "running"})
+        if path == "/openai/v1/containers/cntr-test/files":
+            if req.method == "POST":
+                if req.headers.get("content-type", "").startswith("multipart/form-data"):
+                    assert staged
+                    name, code = _multipart_file(req)
+                    assert name.startswith("chat-input-rebuild-") and name.endswith(".py")
+                    loaders.append(name)
+                    code = code.replace(b"/tmp/chat-inputs", str(tmp_path / "work" / "chat-inputs").encode())
+                    file_objects["file-loader"] = (name, code.replace(b"/mnt/data", str(sandbox).encode()))
+                    return httpx.Response(200, json=mount("file-loader"))
+                file_id = json.loads(req.content)["file_id"]
+                copied.append(file_id)
+                return httpx.Response(200, json=mount(file_id))
+            return httpx.Response(200, json={"object": "list", "data": [row for _, row in mounts.values()],
+                                             "first_id": None, "last_id": None, "has_more": False})
+        if req.method == "DELETE" and path.startswith("/openai/v1/containers/cntr-test"):
+            if "/files/" in path:
+                part_path, _ = mounts.pop(path.rsplit("/", 1)[-1])
+                assert "transport-" in part_path.name
+                part_path.unlink(missing_ok=True)
+            return httpx.Response(204)
+        if req.method == "GET" and path.startswith("/openai/v1/responses/"):
+            rid = path.rsplit("/", 1)[-1]
+            if rid in stored_preparations:
+                assert any(value == "code_interpreter_call.outputs" for _, value in req.url.params.multi_items())
+                return httpx.Response(200, json=stored_preparations[rid])
+            return httpx.Response(200, json=response(text="Read the original file.", rid="resp-main").model_dump())
+        assert path == "/openai/v1/responses" and req.method == "POST"
+        body = json.loads(req.content)
+        responses.append(body)
+        assert body["tools"][0] == {"type": "code_interpreter", "container": "cntr-test"}
+        if isinstance(body["input"], str):
+            assert not staged
+            script = body["input"].split("```python\n", 1)[1].split("```", 1)[0]
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                exec(script.replace("/mnt/data", str(sandbox)), {})
+            filtered = assembly == "content_filter"
+            rid = f"resp-prep-{len(responses)}"
+            raw = response("incomplete" if filtered else "completed", "Prepared the inputs.", rid=rid,
+                           reason="content_filter" if filtered else None).model_dump()
+            raw["output"].insert(0, {"id": "ci-prep", "type": "code_interpreter_call", "code": script,
+                "status": "completed", "container_id": "cntr-test", "outputs": [{"type": "logs", "logs": out.getvalue()}]})
+            saved = json.loads(json.dumps(raw))
+            if len(responses) == 1 and assembly in {"late_logs", "missing_logs"}:
+                raw["output"][0]["outputs"] = None
+                assert len(list(sandbox.glob("*transport-*.zip"))) == 4
+            stored_preparations[rid] = raw if assembly == "missing_logs" else saved
+            return httpx.Response(200, json=raw)
+        assert not any(file_id in req.content.decode() for file_id in file_objects if file_id.startswith("file-part-"))
+        if staged:
+            assert len(loaders) == 1 and loaders[0] in body["instructions"]
+            assert not (sandbox / "chat-inputs").exists()
+            assert "once the input loader completes successfully" in req.content.decode()
+            setup = body["instructions"].split("```python\n", 1)[1].split("```", 1)[0]
+            with contextlib.redirect_stdout(io.StringIO()) as emitted:
+                exec(setup.replace("/mnt/data", str(sandbox)), {})
+            assert emitted.getvalue().splitlines()[-1] == "CHAT_INPUTS_READY"
+        input_root = tmp_path / "work" if staged else sandbox
+        restored = list((input_root / "chat-inputs").glob(f"*/{archive_name}"))
+        assert len(restored) == 1 and restored[0].read_bytes() == data
+        if staged:
+            assert not (sandbox / "chat-inputs").exists()
+            assert len(list(sandbox.glob("*transport-*.zip"))) == 4
+            restored[0].unlink()
+            with contextlib.redirect_stdout(io.StringIO()):
+                exec(setup.replace("/mnt/data", str(sandbox)), {})
+            assert restored[0].read_bytes() == data
+        else:
+            assert not list(sandbox.glob("*transport-*.zip"))
+        provider_root = "/tmp" if staged else "/mnt/data"
+        assert f"{provider_root}/{restored[0].relative_to(input_root).as_posix()}" in req.content.decode()
+        final = response(text="Read the original file.", rid="resp-main").model_dump()
+        if body.get("stream"):
+            event = {"type": "response.completed", "sequence_number": 0, "response": final}
+            return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                  content=("data: " + json.dumps(event) + "\n\n").encode())
+        return httpx.Response(200, json=final)
+
+    make_client = lambda endpoint: _sdk_client(endpoint, handle)
     monkeypatch.setattr(provider, "make_client", make_client)
-    # Only shorten transfer backoff, never mutate the generation cancellation event.
-    monkeypatch.setattr(UploadSession, "send", lambda self, op, handle, **kw: _one_attempt(self, op, handle))
-    result = client.post(f"/api/conversations/{conversation['id']}/messages/start",
-                         json={"content": "Read it", "model_id": "test-model", "attachment_ids": [attachment.json()[0]["id"]]})
-    job = main._generations[result.json()["generation"]["id"]]
+    monkeypatch.setattr(main, "make_client", make_client)
+    started = client.post(f"/api/conversations/{chat_id}/messages/start", json={"content": "Read it",
+        "model_id": "test-model", "attachment_ids": [row["id"] for row in rows]})
+    assert started.status_code == 202
+    job = main._generations[started.json()["generation"]["id"]]
     assert job.wait(5)
+    original = main.db.get_attachment(rows[-1]["id"])
+    assert (main.UPLOAD_DIR / original["stored_name"]).read_bytes() == data
+    transfer = file_transfers.decode_transfer(original["provider_files"]["azure-openai"])
+    assert transfer and len(transfer.file_ids) == 4
+    assert len(seed_lists) == 1
+    assert len(seed_lists[0]) == min(50, ordinary_count + 4)
+    assert len(copied) == max(0, ordinary_count + 4 - 50) + (assembly == "missing_part")
+    assert not any("/uploads" in path for _, path in requests)
+    assert requests.count(("POST", "/openai/v1/files")) == 5
     diagnostic = client.get(f"/api/generations/{job.id}/diagnostics").json()
-    assert diagnostic["phase"] == "preparing_files"
-    assert diagnostic["response_create_started"] is False
-    assert diagnostic["failure"]["apim-request-id"] == "file-request"
-    assert requests == ["/v1/files"]
-    message = main.db.list_messages(conversation["id"])[-1]
-    assert "No model generation was submitted" in message["content"]
-    assert "unconfirmed" not in message["content"]
+    assembly_transfers = [row for row in diagnostic["file_transfers"] if row["operation"] == "assemble_file"]
+    if staged:
+        assert job.status == "completed" and len(responses) == 1
+        assert not assembly_transfers
+        assert diagnostic["files"]["assembly_mode"] == "in_analysis"
+        assert [row["status"] for row in diagnostic["file_transfers"] if row["operation"] == "stage_file"] == [
+            "mounting", "staged"]
+    elif assembly in {"bad_part", "content_filter"}:
+        assert job.status == "failed" and len(responses) == 1
+        assert ("DELETE", "/openai/v1/containers/cntr-test") in requests
+        assert diagnostic["phase"] == "assembling_files" and not diagnostic["response_create_started"]
+        assert assembly_transfers[-1]["reason"] == assembly
+        assert assembly_transfers[-1]["response_id"] == "resp-prep-1"
+        assert "not submitted for analysis" in main.db.list_messages(chat_id)[-1]["content"]
+    else:
+        retried = assembly in {"missing_logs", "missing_part"}
+        assert job.status == "completed" and len(responses) == 2 + retried
+        assert assembly_transfers[-1]["status"] == "verified"
+        assert assembly_transfers[-1]["attempt"] == 1 + retried
+        assert diagnostic["active_transfer"] is None
+        assert requests.count(("GET", "/openai/v1/responses/resp-prep-1")) == (
+            assembly in {"late_logs", "missing_logs"})
+        if assembly == "missing_part":
+            assert copied == [transfer.file_ids[1]]
 
 
-def _one_attempt(session, op, handle):
-    session.on_progress({"operation": "file_upload", "status": "uploading", "part": 1, "parts": 1})
-    handle.seek(0)
-    return op()
+def test_chunk_upload_reuses_completed_parts_after_failure(tmp_path, monkeypatch):
+    source = tmp_path / "data.zip"
+    source.write_bytes(b"archive content")
+    endpoint = SimpleNamespace(id="mock", api_key="test", base_url="https://example.invalid/openai/v1/")
+    monkeypatch.setattr(file_transfers, "PART_BYTES", 5)
+    posted, checked = [], []
+    failed = True
+
+    def handle(req):
+        if req.method == "GET":
+            checked.append(req.url.path.rsplit("/", 1)[-1])
+            return httpx.Response(200, json=_file_result("file-part-1", posted[0], b"first part"))
+        name, body = _multipart_file(req)
+        if name == source.name:
+            return httpx.Response(408, json={"error": {"code": "Timeout", "message": "Timed out"}})
+        if failed and len(posted) == 1:
+            return httpx.Response(400, json={"error": {"code": "BadPart", "message": "Part upload rejected"}})
+        posted.append(name)
+        return httpx.Response(200, json=_file_result(f"file-part-{len(posted)}", name, body))
+
+    monkeypatch.setattr(provider, "make_client", lambda endpoint: _sdk_client(endpoint, handle))
+    cache = tmp_path / "parts"
+    with pytest.raises(Exception, match="Part upload rejected"):
+        provider.upload_file(endpoint, source, source.name, cache_dir=cache)
+    failed = False
+    transfer = file_transfers.decode_transfer(provider.upload_file(endpoint, source, source.name, cache_dir=cache))
+    assert checked == ["file-part-1"]
+    assert len(posted) == 3 and len(set(posted)) == 3
+    assert transfer.file_ids == ("file-part-1", "file-part-2", "file-part-3")
 
 
 def test_background_creation_and_get_timeout_never_repost(monkeypatch):

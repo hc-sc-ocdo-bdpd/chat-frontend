@@ -74,6 +74,8 @@ class FileArchiver:
         endpoint = self.endpoint_for(state['endpoint_id'])
         containers = set(state.get('containers', []))
         paths = set(state.get('paths', []))
+        pending_exports = state.get('exports', [])
+        verified_exports = file_exports.verified_by_path(pending_exports)
         cutoff = message['created_at']
         # A container_file_citation is an exact downloadable identity even when
         # Azure only supplies filename/container_id/file_id and no /mnt/data path.
@@ -136,10 +138,16 @@ class FileArchiver:
             if key in sources and matches(record, sources[key]):
                 saved[key] = record
 
+        def resolved_paths():
+            return ({row.get('sandbox_path') for key, row in saved.items() if matches(row, sources[key])}
+                    | {row.get('sandbox_path') for row in local_records.values() if not row.get('source_file_id')})
+
         def counts():
-            resolved = {row.get('sandbox_path') for key, row in saved.items() if matches(row, sources[key])}
+            resolved = resolved_paths()
             unresolved = paths - resolved
-            pending = sum(not matches(saved.get(key), source) for key, source in sources.items())
+            verified_resolved = resolved & verified_exports.keys()
+            pending = sum(not matches(saved.get(key), source) and source.get('sandbox_path') not in verified_resolved
+                          for key, source in sources.items())
             cited_only = {key for key in cited if sources.get(key, {}).get('sandbox_path') not in paths}
             saved_cited_only = sum(matches(saved.get(key), sources[key]) for key in cited_only if key in sources)
             return {'saved_count': len(local_records), 'source_count': len(sources),
@@ -170,6 +178,9 @@ class FileArchiver:
             nonlocal last_progress
             if self.shutdown.is_set():
                 return
+            export = verified_exports.get(source.get('sandbox_path'))
+            if export:
+                source.update(expected_bytes=export['expected_bytes'], expected_sha256=export['expected_sha256'])
             identity = (source['container_id'], source['file_id'])
             key = (source['container_id'], source['file_id'], source.get('expected_bytes'))
             record = saved.get(identity)
@@ -203,8 +214,7 @@ class FileArchiver:
             self.db.update_file_capture(message_id, {**counts(), 'status': 'saving', 'phase': 'checking',
                 'attempts': attempts, 'next_retry_at': None, 'current_bytes': 0, 'current_size': None})
             errors, listing_cache, attempted = [], {}, set()
-            # Refresh this response only. A completed response can publish its
-            # file annotations later; a model request is never resubmitted.
+            # A stored response can publish file annotations after it ends.
             try:
                 with self.make_client(endpoint).with_options(timeout=file_reads.timeout(15), max_retries=0) as client:
                     if state.get('response_id'):
@@ -232,13 +242,43 @@ class FileArchiver:
                 key = (source['container_id'], source['file_id'])
                 if source.get('sandbox_path') in paths or key in cited:
                     save_source(source, errors)
-            missing = paths - {row.get('sandbox_path') for key, row in saved.items() if matches(row, sources[key])}
+            missing = paths - resolved_paths()
             if missing:
                 try:
                     with self.make_client(endpoint).with_options(timeout=file_reads.timeout(15), max_retries=0) as client:
-                        for cid in sorted(containers):
+                        exports_by_response = {}
+                        for key in ('publication_response_id', 'response_id'):
+                            for export in pending_exports:
+                                rid = export.get(key)
+                                if rid and export.get('sandbox_path') in missing:
+                                    exports_by_response.setdefault(rid, []).append(export)
+                        for rid, exports in exports_by_response.items():
+                            if not any(export.get('sandbox_path') in missing for export in exports):
+                                continue
+                            try:
+                                file_reads.check()
+                                response = artifacts.raw(client.responses.retrieve(rid))
+                            except Exception as exc:
+                                errors.append(details(exc, 'retrieve export response'))
+                                continue
+                            if file_exports.export_is_blocked(response):
+                                continue
+                            published = file_exports.verified_by_path(
+                                export for export in exports if export.get('publication_response_id') == rid)
+                            for citation in artifacts.references(response)[1]:
+                                source = file_exports.resolve_pending(citation, exports)
+                                if not source and published:
+                                    source = file_exports.verified_source(citation, published)
+                                if not source or source['sandbox_path'] not in missing:
+                                    continue
+                                key = (source['container_id'], source['file_id'])
+                                sources[key] = merge_source(sources.get(key), source)
+                                save_source(sources[key], errors)
+                                if matches(saved.get(key), sources[key]):
+                                    missing.discard(source['sandbox_path'])
+                        for cid in sorted(containers) if missing else []:
                             listing_errors = []
-                            exports = [row for row in state.get('exports', [])
+                            exports = [row for row in pending_exports
                                        if row.get('container_id') == cid and row.get('sandbox_path') in missing]
                             # Always restrict discovery to paths linked in the
                             # assistant output. A container is not a download
@@ -270,7 +310,7 @@ class FileArchiver:
                 if source.get('sandbox_path') not in paths and key not in cited:
                     continue
                 save_source(source, errors)
-            unresolved = paths - {row.get('sandbox_path') for key, row in saved.items() if matches(row, sources[key])}
+            unresolved = paths - resolved_paths()
             # History and input-item pages are immutable; recheck at intervals,
             # sharing listings across paths rather than repeating the same GETs.
             history_signature = json.dumps([sorted(unresolved), sorted(containers), sorted(sources)])

@@ -1,11 +1,14 @@
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from contextlib import nullcontext
 
 import httpx
+import pytest
 
 from app.provider import build_response_arguments
-from test_response_recovery import app_client
+from test_file_capture_recovery import connect
+from test_response_recovery import app_client, response
 
 
 class PreflightClient:
@@ -123,3 +126,70 @@ def test_preflight_proves_real_download_before_expensive_response(app_client, mo
     assert result["container_id"] == "cntr-preflight"
     assert result["probe_file_id"] == "cfile-probe"
     assert {"file-a", "file-b", "cfile-probe"}.issubset(set(result["baseline_file_ids"]))
+
+
+@pytest.mark.parametrize("mode,fresh,with_input", [
+    ("auto", False, False),
+    ("auto", True, False),
+    ("off", True, True),
+])
+def test_followup_skips_optional_download_probe(app_client, monkeypatch, mode, fresh, with_input):
+    main, client = app_client
+    monkeypatch.setattr(main, "FILE_EXPORT_PREFLIGHT_MODE", mode)
+    calls = []
+    terminal = response(text="42", rid="resp-followup").model_dump()
+    terminal["output"].insert(0, {
+        "type": "code_interpreter_call", "id": "ci-followup", "status": "completed",
+        "container_id": "cntr-followup", "code": "print(2 * 21)",
+        "outputs": [{"type": "logs", "logs": "42\n"}],
+    })
+
+    def azure(request):
+        if request.method == "GET" and request.url.path.endswith("/responses/resp-followup"):
+            return httpx.Response(200, json=terminal)
+        if request.method != "POST" or not request.url.path.endswith("/responses"):
+            raise httpx.ConnectError("Connection error during download probe", request=request)
+        body = json.loads(request.content)
+        if not body.get("stream"):
+            raise httpx.ConnectError("Connection error during download probe", request=request)
+        calls.append(body)
+        event = {"type": "response.completed", "sequence_number": 0, "response": terminal}
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              content=f"data: {json.dumps(event)}\n\n")
+
+    connect(monkeypatch, main, azure)
+    chat_id = client.post("/api/conversations", json={}).json()["id"]
+    main.db.add_message(chat_id, "assistant", "The previous total was 21.", {})
+    main.db.update_conversation(chat_id, previous_response_id="resp-previous",
+                                previous_endpoint_id="azure-openai", previous_model_id="test-model")
+    attachment_ids = []
+    if with_input:
+        uploaded = client.post(f"/api/conversations/{chat_id}/attachments",
+                               files={"files": ("totals.txt", b"21", "text/plain")})
+        assert uploaded.status_code == 200
+        attachment_ids = [uploaded.json()[0]["id"]]
+        main.db.set_provider_file(attachment_ids[0], "azure-openai", "file-totals")
+    started = client.post(f"/api/conversations/{chat_id}/messages/start", json={
+        "content": "Double the previous total.",
+        "model_id": "test-model", "reasoning_effort": "max", "verbosity": "high",
+        "max_output_tokens": 128000, "use_code_interpreter": True, "use_web_search": True,
+        "fresh_code_interpreter": fresh,
+        "attachment_ids": attachment_ids,
+    })
+    assert started.status_code == 202
+    job = main._generations[started.json()["generation"]["id"]]
+    assert job.wait(5) and job.status == "completed"
+    assert len(calls) == 1
+    request = calls[0]
+    assert request.get("previous_response_id") == (None if fresh else "resp-previous")
+    container = {"type": "auto", "memory_limit": "4g"}
+    if with_input:
+        container["file_ids"] = ["file-totals"]
+    assert request["tools"][0] == {"type": "code_interpreter", "container": container}
+    assert request["reasoning"]["effort"] == "max"
+    assert request["max_output_tokens"] == 128000
+    reply = client.get(f"/api/conversations/{chat_id}").json()["messages"][-1]
+    assert reply["content"] == "42"
+    diagnostics = client.get(reply["metadata"]["diagnostics_url"]).json()
+    assert "file_export_preflight" not in diagnostics
+    assert diagnostics["response_id"] == "resp-followup"

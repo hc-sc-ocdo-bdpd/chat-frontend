@@ -10,8 +10,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-MAX_CONTAINER_FILES = 50
-MAX_BUNDLE_BYTES = 500 * 1024 * 1024
+from .file_transfers import MAX_CONTAINER_FILES, MAX_FILE_BYTES, SHARDED_FILE_PREFIX, decode_transfer
+
+MAX_BUNDLE_BYTES = MAX_FILE_BYTES
 
 
 @dataclass(frozen=True)
@@ -117,8 +118,10 @@ def upload_bundle(endpoint: Any, sources: list[SourceFile], cache_dir: Path,
     cache_path = cache_dir / f"{cache_key}.json"
     try:
         cached = json.loads(cache_path.read_text(encoding="utf-8"))
-        if isinstance(cached.get("file_id"), str) and cached["file_id"]:
-            return row, cached["file_id"]
+        file_id = cached.get("file_id")
+        if (isinstance(file_id, str) and file_id
+                and (not file_id.startswith(SHARDED_FILE_PREFIX) or decode_transfer(file_id))):
+            return row, file_id
     except (OSError, ValueError, AttributeError):
         pass
 
@@ -149,10 +152,13 @@ def upload_bundle(endpoint: Any, sources: list[SourceFile], cache_dir: Path,
     return row, provider_id
 
 
-def bundle_prompt(named_files: list[tuple[dict[str, Any], str]]) -> str:
-    bundles = [{"file_id": provider_id, "filename": row["original_name"],
-                "file_count": row["bundle_count"]}
-               for row, provider_id in named_files if row.get("bundle_count")]
+def bundle_prompt(named_files: list[tuple[dict[str, Any], str]], *, staged=False) -> str:
+    bundles = []
+    for row, provider_id in named_files:
+        if row.get("bundle_count"):
+            transfer = decode_transfer(provider_id)
+            location = {"path": transfer.input_path(staged=staged)} if transfer else {"file_id": provider_id}
+            bundles.append({**location, "filename": row["original_name"], "file_count": row["bundle_count"]})
     if not bundles:
         return ""
     return (
