@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from openai import OpenAI
+from openai import APIError, OpenAI
 
 from app.diagnostics import error_details
 from app.provider import build_history_input
@@ -275,6 +275,45 @@ def test_real_sdk_azure_sse_error_recovers_terminal_response(make_stream):
     client.close()
 
 
+@pytest.mark.parametrize("saved_status", ["completed", "in_progress", "failed", "unavailable"])
+def test_capacity_error_checks_the_stored_response_once(saved_status):
+    requests = []
+    capacity_error = {"code": "no_capacity", "type": "too_many_requests", "message": "Capacity unavailable"}
+
+    def handler(request):
+        requests.append((request.method, request.url.path))
+        if request.method == "POST":
+            events = [
+                {"type": "response.created", "sequence_number": 0,
+                 "response": response("in_progress", "").model_dump()},
+                {"type": "error", "error": capacity_error},
+            ]
+            wire = "".join(f"data: {json.dumps(item)}\n\n" for item in events)
+            return httpx.Response(200, content=wire, headers={"content-type": "text/event-stream"})
+        assert "stream" not in request.url.params
+        if saved_status == "unavailable":
+            return httpx.Response(404, json={"error": {"message": "Response unavailable"}})
+        return httpx.Response(200, json=response(
+            saved_status, text="Saved answer" if saved_status == "completed" else "",
+            error={"code": "server_error", "message": "Failed"} if saved_status == "failed" else None,
+        ).model_dump())
+
+    with OpenAI(api_key="fake", base_url="https://example.test/openai/v1/",
+                http_client=httpx.Client(transport=httpx.MockTransport(handler))) as client:
+        stream = ResumableResponseStream(client, {
+            "model": "test-model", "input": "Summarize the notes",
+            "stream": True, "background": False, "store": True,
+        })
+        if saved_status == "completed":
+            assert list(stream)[-1].response.output_text == "Saved answer"
+        else:
+            with pytest.raises(APIError) as exc:
+                list(stream)
+            assert exc.value.code == "no_capacity"
+            assert stream.terminal
+        assert requests == [("POST", "/openai/v1/responses"), ("GET", "/openai/v1/responses/resp-1")]
+
+
 def test_cancel_registered_after_stop_is_applied():
     from app.jobs import GenerationJob
     job = GenerationJob({"id": "one", "conversation_id": "chat"}, {})
@@ -339,14 +378,21 @@ def test_failure_keeps_partial_output_and_durable_diagnostics(app_client, monkey
     assert bool(chat.get("previous_response_id")) == (status == "incomplete")
 
 
-def test_completed_file_citation_survives_later_provider_failure(app_client, monkeypatch, make_stream):
+@pytest.mark.parametrize("code", ["server_error", "no_capacity"])
+def test_completed_file_citation_survives_later_provider_failure(app_client, monkeypatch, make_stream, code):
     main, client = app_client
     item = {"type": "message", "content": [{"type": "output_text", "text": "Report",
             "annotations": [{"type": "container_file_citation", "container_id": "cntr-1",
                              "file_id": "cfile-1", "filename": "report.csv"}]}]}
+    failure = {"code": code, "message": "Provider stopped the response"}
+    if code == "no_capacity":
+        terminal = event("error", 2, error=failure)
+        stored = [response("in_progress", "")]
+    else:
+        terminal = event("response.failed", 2, response=response("failed", "", error=failure))
+        stored = []
     provider = Client([Stream([created(), event("response.output_item.done", 1,
-                    item=SimpleNamespace(model_dump=lambda: item)),
-                    event("response.failed", 2, response=response("failed", "", error={"code": "server_error", "message": "Failed"}))])])
+                    item=SimpleNamespace(model_dump=lambda: item)), terminal])], stored)
     monkeypatch.setattr(main, "stream_response", lambda **kwargs: make_stream(provider, kwargs["on_diagnostics"]))
     monkeypatch.setattr(main, "download_generated_file", lambda *args: httpx.Response(200, content=b"value\n42\n"))
     conversation = client.post("/api/conversations", json={}).json()
@@ -356,3 +402,9 @@ def test_completed_file_citation_survives_later_provider_failure(app_client, mon
     message = client.get(f"/api/conversations/{conversation['id']}").json()["messages"][-1]
     url = message["metadata"]["generated_files"][0]["url"]
     assert client.get(url).content == b"value\n42\n"
+    if code == "no_capacity":
+        assert "capacity was unavailable" in message["content"]
+        diagnostics = client.get(message["metadata"]["diagnostics_url"]).json()
+        assert diagnostics["failure"]["code"] == "no_capacity"
+        assert len(provider.creates) == 1
+        assert provider.gets == [{"response_id": "resp-1"}]

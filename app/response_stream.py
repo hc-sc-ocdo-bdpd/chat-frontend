@@ -1233,9 +1233,28 @@ class ResumableResponseStream:
                         "rate_limit_exceeded", "timeout", "request_timeout"}
 
     def _recover(self, error: Any = None, *, prefer_polling: bool = False) -> bool:
-        if self.closed or not self.response_id or (error is not None and not self._recoverable(error)):
+        if self.closed or not self.response_id:
+            return False
+        capacity_error = (
+            not self._polling and error is not None and error_details(error).get("code") == "no_capacity"
+        )
+        if error is not None and not (capacity_error or self._recoverable(error)):
             return False
         self._close_current()
+        if capacity_error:
+            # Check for a stored completion once. The capacity error ends the stream.
+            response = None
+            try:
+                response = self._retrieve()
+            except Exception as exc:
+                self._record_error(exc)
+            if self.closed or field(response, "status") != "completed":
+                self.terminal = True
+                return False
+            self.current_iterator = iter([self._terminal_event(response)])
+            self._polling = False
+            return True
+
         deadline = time.monotonic() + self.recovery_seconds
         while not self.closed and self.resume_failures < self.max_resume_attempts:
             if time.monotonic() >= deadline:

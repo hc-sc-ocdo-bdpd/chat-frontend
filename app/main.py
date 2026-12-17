@@ -2236,6 +2236,7 @@ def _run_generation_job(
     polled_item_ids = set()
     link_scan_tail = ""
     provider_stream: Any | None = None
+    stream_failure: dict[str, Any] | None = None
     diagnostics: dict[str, Any] = {
         "generation_id": job.id,
         "started_at": started_at,
@@ -2981,6 +2982,7 @@ def _run_generation_job(
                 break
 
             if event_type == "error":
+                stream_failure = error_details(event)
                 raise RuntimeError(stream_event_error(event))
 
         if job.cancel_event.is_set():
@@ -3120,8 +3122,8 @@ def _run_generation_job(
             if len(saved_text) > len(assistant_text):
                 assistant_text = saved_text
         provider_status = field(snapshot, "status", "unknown")
-        failure = error_details(exc)
-        if provider_status == "failed":
+        failure = stream_failure or error_details(exc)
+        if provider_status == "failed" and failure.get("code") != "no_capacity":
             failure = error_details(snapshot)
         save_diagnostics({
             "app_status": "failed", "completed_at": time.time(),
@@ -3143,7 +3145,9 @@ def _run_generation_job(
         notice = f"Request failed: {exc}"
         submitted = diagnostics.get("response_create_started") or any(
             row.get("operation", "").startswith("create") for row in diagnostics.get("requests", []))
-        if provider_status == "incomplete":
+        if failure.get("code") == "no_capacity":
+            notice = "Azure could not complete this request because capacity was unavailable."
+        elif provider_status == "incomplete":
             notice = failure_message(snapshot)
         elif provider_stream is None and not submitted:
             notice = (f"File preparation failed: {exc}" if diagnostics.get("phase") in {
