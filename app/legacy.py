@@ -1,4 +1,4 @@
-"""Read the previous repo's app.db once. Keep its message order, project links and saved files."""
+"""One-time import of conversations, projects and file references from app.db."""
 
 import json
 import sqlite3

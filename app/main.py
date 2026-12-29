@@ -423,8 +423,7 @@ def create_app(settings=None, transport=None):
 
     @app.post("/api/turns")
     async def send(data: Send):
-        # A lost acknowledgement is safe to replay. Never acknowledge a
-        # different draft just because it reused the same client key.
+        # A retry must match the original payload for this client key.
         def receipt():
             existing = db.row("turns", data.id)
             if existing:
@@ -490,8 +489,8 @@ def create_app(settings=None, transport=None):
         snapshot = selection()
         _, project, files = snapshot
         if files:
-            # Reject predictable failures *before* clearing the browser draft,
-            # binding any uploads or starting the paid job. No SQL in the worker.
+            # Validate the selection before committing the draft. Recheck the
+            # snapshot after the file worker returns to the event loop.
             try:
                 await asyncio.to_thread(
                     inputs.plan,
@@ -590,8 +589,7 @@ def create_app(settings=None, transport=None):
                 if not t:
                     return
                 if t != previous:
-                    # Every new SSE connection gets a full snapshot. On that
-                    # connection append only new tokens, replacing on correction.
+                    # A new stream or a correction requires a full snapshot.
                     outputs = (
                         db.all(
                             "SELECT name,source FROM files WHERE turn=? AND kind='output'",

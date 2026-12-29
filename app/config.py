@@ -1,4 +1,4 @@
-"""Parse secrets on the server. Only Model instances are sent to the browser."""
+"""Server-side deployment settings and public model profiles."""
 
 from __future__ import annotations
 
@@ -92,7 +92,7 @@ def detect_family(name: str):
 
 
 class SetupIssue(ValueError):
-    """Only messages safe to display in the local setup UI."""
+    """Configuration error suitable for display without exposing credentials."""
 
 
 def _deployment(env, index, name):
@@ -135,8 +135,7 @@ def _deployment(env, index, name):
         raise SetupIssue(
             f"Unknown model profile for deployment {index}. Check AZURE_OPENAI_MODEL_{index}."
         )
-    # A custom alias can be mapped from the UI. An explicit environment
-    # binding always wins and disables changes from the browser.
+    # An explicit profile takes precedence over a saved alias mapping.
     profiles = (
         ["basic", *CATALOG["models"]] if family == "basic" and not get("MODEL") else []
     )
@@ -168,7 +167,7 @@ def _deployment(env, index, name):
             ("verbosity", "VERBOSITY_OPTIONS"),
         ):
             if get(k):
-                # Old .env files can list values a particular model cannot accept.
+                # Overrides can restrict but not extend a profile’s supported values.
                 choices = [s.strip() for s in get(k).split(",")]
                 setattr(model, prop, [v for v in getattr(model, prop) if v in choices])
         model.code = flag("CODE_INTERPRETER", model.code)
@@ -226,8 +225,7 @@ def load(env=None):
         names["1"] = env["AZURE_OPENAI_DEPLOYMENT"].strip()
     if not names:
         issues.append("Set AZURE_OPENAI_DEPLOYMENT_1 in .env.")
-    # A typo in one entry must not lock the user out of local chat history.
-    # Do not guess which resource to use if two deployments share an ID.
+    # Validate entries independently. Duplicate IDs cannot identify a resource.
     counts = Counter(names.values())
     for index in sorted(names, key=int):
         name = names[index]
@@ -240,8 +238,7 @@ def load(env=None):
             config.deployments[name] = _deployment(env, index, name)
         except SetupIssue as exc:
             issues.append(str(exc))
-    # The current model button, bylines and project menu show *only* label.
-    # Disambiguate collisions (including remappable aliases), not every label.
+    # Label-only menus need distinct names across all profiles of an alias.
     labels = Counter(d.model.label.casefold() for d in config.deployments.values())
     for dep in config.deployments.values():
         if labels[dep.model.label.casefold()] > 1:

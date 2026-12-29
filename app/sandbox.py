@@ -1,4 +1,4 @@
-"""Virtual Foundry download addresses. Never use these as local filesystem paths."""
+"""Foundry download addresses in a virtual namespace separate from local paths."""
 
 from __future__ import annotations
 
@@ -9,8 +9,7 @@ from pathlib import Path
 from urllib.parse import quote, unquote
 
 ROOT = "/mnt/data/"
-# Include destinations in images, adjacent links, literal parentheses in a
-# filename, angle brackets and bare sandbox URLs. Not arbitrary paths in prose.
+# Match Markdown destinations and bare sandbox URLs outside code samples.
 _ADDRESS = re.compile(
     r"(?P<code>```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`)"
     r"|(?m:^[ \t]{0,3}\[[^\]\r\n]+\]:[ \t]*<?(?P<ref>(?:sandbox:)?/mnt/data/[^\s<>]+))"
@@ -96,7 +95,7 @@ def by_name(paths):
 
 
 def download_name(source, groups, used):
-    """Make collisions visible on file cards, on Windows, and in the local ZIP."""
+    """Assign a unique Windows-compatible name for the file card and ZIP."""
     name = source["name"]
     path = source.get("path")
     if path and len(groups[name]) > 1:
@@ -106,11 +105,10 @@ def download_name(source, groups, used):
 
 
 def present(answer, outputs, *, final=True):
-    """Adapt exact identities to the existing client's per-turn filename lookup.
+    """Map source paths to download names without changing stored history.
 
-    The stored answer (and model history) stays intact. Never rely on how many
-    transfers have *finished*: a failed sibling must not turn into a match.
-    Also protect old chats in which v2.1 recorded only one of two paths.
+    Uniqueness depends on all links and outputs in the turn, including
+    failed or pending transfers and links without a recorded file.
     """
     if not outputs or not answer or "/mnt/data/" not in answer:
         return answer
@@ -137,8 +135,7 @@ def present(answer, outputs, *, final=True):
         raw = answer[start:end]
         if len(names) == 1 and counts[names[0]] == 1:
             name = names[0]
-            # Retain the provider URL where possible. If the public name was
-            # disambiguated, give Markdown a matching, safely encoded target.
+            # The Markdown client matches the decoded basename to the file card.
             target = raw
             if path.split("/")[-1] != name or re.search(r"[\s()]", raw):
                 target = "sandbox:" + ROOT + quote(name, safe="")
@@ -146,8 +143,7 @@ def present(answer, outputs, *, final=True):
                 label = re.sub(r"([\\`*_\[\]<>])", r"\\\1", name)
                 target = f"[{label}]({target})"
         else:
-            # Non-sandbox fragment renders as plain text, not an accidental
-            # basename fallback to an unrelated ready file.
+            # Unresolved links render as text without a filename fallback.
             target = raw if bare else "#file-unavailable"
         result.extend((answer[offset:start], target))
         offset = end

@@ -41,7 +41,7 @@ import { Effort, ModelPicker, ResponseSettings, Setup } from './Settings'
 import { Icon, useOutsideDrop } from './shared'
 import { Messages } from './Messages'
 
-// Project a twisted ribbon onto a rounded triangle. Reuse the paths on every keystroke.
+// Precompute the ribbon paths outside the composer render cycle.
 const ribbon = Array.from({ length: 52 }, (_, i) => {
   let path = ''
   for (let j = 0; j < 128; j++) {
@@ -160,7 +160,7 @@ export function Workspace({
   }
   const saving = chat?.files.some((f) => f.status === 'saving')
   const canSend = (prompt.trim() || uploads.ready.length) && !busy && !uploads.blocked && !running
-  // Preserve the local request identity across an ambiguous acknowledgement.
+  // Retries reuse the client key until the payload changes.
   const payload = JSON.stringify({
     chat: chat?.id,
     project: project?.id,

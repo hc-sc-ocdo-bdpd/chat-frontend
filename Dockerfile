@@ -2,7 +2,7 @@ FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 APP_DATA_DIR=/app/data PIP_DISABLE_PIP_VERSION_CHECK=1
 WORKDIR /app
 COPY requirements.txt .
-# The release carries both supported Linux architectures. Leave wheels out of the image.
+# The build mount keeps both sets of wheels out of the image layers.
 RUN --network=none --mount=type=bind,source=vendor/wheels,target=/wheels,readonly \
     (cd /wheels && sha256sum --check --strict --quiet SHA256SUMS) && \
     python -m pip install --no-cache-dir --no-index --find-links=/wheels --only-binary=:all: -r requirements.txt && \

@@ -1,4 +1,4 @@
-"""Composer rejection, selected context, reusing files and finding work again."""
+"""Attachment validation, context selection, upload reuse and file search."""
 
 import json
 import sqlite3
@@ -123,7 +123,7 @@ def test_reuse_exact_archive_only_and_revalidate_after_restart(tmp_path, fake):
     with sqlite3.connect(tmp_path / "chat-v2.sqlite3") as db:
         db.execute("UPDATE upload_variants SET checked=0")
     with running(tmp_path, fake) as client:
-        # The fake returns 404 on the old upstream file ID.
+        # The simulated provider returns 404 for expired file IDs.
         wait_for(client, send(client, options=options, chat=chat))
         assert len(fake.uploads) == 3
         assert fake.created[-1]["tools"][0]["container"]["file_ids"] == ["file-3"]

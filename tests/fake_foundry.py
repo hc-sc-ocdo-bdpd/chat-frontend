@@ -1,4 +1,4 @@
-"""Use the real database, queue, ASGI routes and HTTP encoder with a fake Foundry."""
+"""ASGI test client with a simulated Foundry transport."""
 
 import json
 import time

@@ -1,4 +1,4 @@
-"""One attachment routing policy for the composer, new jobs and recovered jobs."""
+"""Attachment validation, routing and upload reuse."""
 
 from __future__ import annotations
 
@@ -145,10 +145,10 @@ def _needs_code(f, model, batch):
 
 
 def plan(db, files, options, model, *, preview=False):
-    """Only read local files here. No SQL, uploads, tools, or paid requests.
+    """Plan attachment routes using only local files.
 
-    The send endpoint runs this before accepting a draft. The worker rechecks
-    everything (including large-file hashes) before the first upstream upload.
+    Draft validation defers large-file hashes to the worker, which verifies
+    the full selection before the first upstream upload.
     """
     used = set()
     items = []
@@ -214,10 +214,10 @@ async def _reuse(api, cached):
 
 
 async def upload(db, api, resource, item, *, group=None, name=None):
-    """Cache the actual provider filename and exact ordered archive membership.
+    """Reuse a remote file or archive for the same resource and upload name.
 
-    Keep v2.1's single-file cache intact. At most one extra variant per anchor
-    file/resource survives, and deleting the anchor also deletes its cache.
+    Renames and archives share one variant per anchor file and resource.
+    The variant signature includes the ordered archive members.
     """
     name = name or item.name
     key = (item.file["id"], resource)
@@ -261,7 +261,7 @@ async def upload(db, api, resource, item, *, group=None, name=None):
 
 
 def manifest(items, inputs):
-    """Label the user's new files separately from inherited context after renaming."""
+    """Group selected files by origin and record renamed downloads."""
     origins = {}
     aliases = []
     for item in items:

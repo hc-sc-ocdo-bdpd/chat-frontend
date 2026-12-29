@@ -160,7 +160,7 @@ class Store:
         return path
 
     def forget(self, files):
-        # The original app's binaries are never modified by this version.
+        # Imported files outside the managed blob directory remain untouched.
         for f in files:
             if self.path(f).parent == self.blobs:
                 self.path(f).unlink(missing_ok=True)

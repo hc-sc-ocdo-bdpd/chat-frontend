@@ -1,4 +1,4 @@
-"""One process owns the queue. Browsers observe jobs but never own provider requests."""
+"""Process-local job queue and response recovery independent of browser sessions."""
 
 from __future__ import annotations
 
@@ -71,7 +71,7 @@ def status_message(data):
 
 
 class StreamText:
-    """Deltas are provisional. 'done' events replace a part, never append it twice."""
+    """Replace provisional deltas with completed content parts."""
 
     def __init__(self):
         self.parts = {}
@@ -189,7 +189,7 @@ class Runner:
             t["state"] == "interrupted" and t["response"]
         ):
             self.db.checkpoint(id, state="cancelling", stage="Stopping", error=None)
-            # While the POST is in flight, keep reading until we have the ID to cancel.
+            # Cancellation requires the ID from the initial submission.
             if t["response"]:
                 task = self.tasks.get(id)
                 if task and not task.done():
@@ -250,12 +250,12 @@ class Runner:
 
     async def body(self, t, dep, api):
         options = Options.model_validate_json(t["options"])
-        # A preparing turn can survive a restart with revised .env restrictions.
+        # Deployment restrictions may have changed since the job was queued.
         dep.model.validate_options(options)
         parts, files = await inputs.prepare(self.db, api, t, options, dep.model)
         history = []
-        # Replay visible text and the selected files independently of any expiring
-        # provider chain. Never inherit a prior turn's persistent deadline or tools.
+        # Rebuild visible history without inheriting tools or deadlines from
+        # previous responses.
         for old in self.db.all(
             "SELECT prompt,answer,state,inputs FROM turns WHERE chat=? AND id<>? ORDER BY started,rowid",
             t["chat"],
@@ -289,7 +289,7 @@ class Runner:
         return request_body(dep, options, history, instructions, files)
 
     def snapshot(self, id, data, *, stream=None):
-        """Merge snapshots, saving a usable identity *before* decoding the output."""
+        """Persist the response ID before decoding potentially incomplete output."""
         row = self.db.row("turns", id)
         if data.get("id"):
             rid = segment(data["id"])
@@ -307,8 +307,8 @@ class Runner:
                 "Foundry returned unreadable response data.", 422
             ) from exc
 
-        # A status-only completion is not proof that the last streamed prefix
-        # was the whole answer. Ask for the stored response once, never POST.
+        # A completion status alone cannot confirm streamed text. Verify
+        # unfinished parts against the stored response without resubmitting.
         unconfirmed = (
             status == "completed"
             and bool(row["answer"])
@@ -388,8 +388,8 @@ class Runner:
         self.db.checkpoint(id, state="submitting", stage="Contacting Foundry")
         text = StreamText()
         try:
-            # Heartbeats can keep an HTTP read alive indefinitely. Once an ID
-            # is durable, a silent stream can safely give way to polling.
+            # Heartbeats can mask a stalled stream. Polling is safe once the
+            # response ID has been saved.
             async with (
                 aclosing(api.create(body)) as stream,
                 asyncio.timeout(None) as idle,
@@ -471,8 +471,7 @@ class Runner:
                         data = await api.cancel(rid)
                         sent_cancel = True
                     except (httpx.HTTPError, ProviderError, ValueError) as exc:
-                        # A lost cancellation receipt is not a reason to keep
-                        # cancelling an already completed or stopped response.
+                        # Check for a terminal state before retrying cancellation.
                         if isinstance(
                             exc, ProviderError
                         ) and exc.status not in TRANSIENT | {400}:
@@ -509,9 +508,8 @@ class Runner:
                     0,
                 }:
                     raise
-                # A laptop can be offline for hours during a Persistent job.
-                # Keep GET-only recovery alive across that window, but don't
-                # keep bad IDs, credentials or an unconfirmed Stop spinning.
+                # Long jobs tolerate extended network outages. Cancellation and
+                # non-transient failures use a shorter retry window.
                 transient = isinstance(e, httpx.TransportError) or (
                     getattr(e, "status", None) in TRANSIENT
                 )

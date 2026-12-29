@@ -1,4 +1,4 @@
-"""Keep original bytes on local disk. Never open a path supplied by a model."""
+"""Local file storage and transfer. Provider paths identify remote files only."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ def _digest(path, stamp):
 
 
 def checked(path, f, *, verify=True):
-    """Run in a worker, including for cache hits and archives. Old imports may lack SHA."""
+    """Check size and any recorded digest in a worker thread."""
     try:
         stat = path.stat()
         if path.is_file() and stat.st_size == f["size"]:
@@ -138,10 +138,10 @@ def extract(response):
                         if path:
                             source["path"] = path
                         else:
-                            # A contradictory path is not a bare filename hint.
+                            # Invalid paths preclude matching by filename.
                             source["unbound"] = True
                     elif text and isinstance(start, int) and isinstance(end, int):
-                        # Only use offsets that actually enclose a unique target.
+                        # Offsets must cover exactly one destination.
                         enclosed = {
                             p
                             for a, b, p, _ in sandbox.destinations(text)
@@ -175,7 +175,7 @@ def _key(source):
 
 
 def register_outputs(db, turn, citations, final):
-    """IDs identify citations; full paths identify uncited links. Never zip by order."""
+    """Match citations by ID and uncited links by full path, independent of order."""
     entries = list(_outputs(db, turn["id"]))
     cited = {_key(s): s for _, s in entries if s.get("fid")}
     for citation in citations:
@@ -186,15 +186,13 @@ def register_outputs(db, turn, citations, final):
         elif not cited[key].get("path") and (
             citation.get("path") or cited[key]["name"] == clean(citation["fid"])
         ):
-            # Annotation-added events can carry just the provider ID; later
-            # item/completion frames supply the usable name for that same ID.
+            # A later event can supply the name missing from the initial citation.
             cited[key].update(citation)
 
     paths = dict.fromkeys(links(turn["answer"])) if final else {}
     groups = sandbox.by_name(paths)
     if paths:
-        # A sole, unqualified citation can identify a sole root link. Nested
-        # paths or conflicting names require path evidence from the container.
+        # Filename-only matches require a unique citation and a unique root path.
         claimed = {s["path"] for _, s in entries if s.get("path")}
         containers = json.loads(turn["containers"])
         for path in paths:
@@ -252,9 +250,8 @@ def register_outputs(db, turn, citations, final):
             )
             saving.append(file_id)
         if final and entries:
-            # Never silently supply yesterday's result under today's name while
-            # its replacement is pending or failed. Originals and the user's
-            # ability to explicitly include the older copy are unaffected.
+            # Exclude superseded outputs from future requests even if the
+            # replacement fails. Older downloads remain available for selection.
             db.db.execute(
                 """UPDATE files SET active=0 WHERE chat=? AND kind='output'
                    AND active=1 AND turn IS NOT ? AND EXISTS (
@@ -267,7 +264,7 @@ def register_outputs(db, turn, citations, final):
 
 
 class AmbiguousLink(ValueError):
-    """Only a manual recheck should retry contradictory evidence."""
+    """Conflicting file matches require a manual retry."""
 
 
 AMBIGUOUS = "More than one file could match this link. No file was substituted."
@@ -327,8 +324,7 @@ async def resolve(api, source, turn):
         match = None
     if match:
         return match
-    # Late annotations must refer to the same stored response, not just a
-    # similarly named file. In particular a bare name cannot resolve siblings.
+    # Late annotations are scoped to the original response and source path.
     if turn["response"]:
         saved = await api.get("responses/" + segment(turn["response"]))
         if saved.get("id") and saved["id"] != turn["response"]:
@@ -365,7 +361,7 @@ async def resolve(api, source, turn):
 
 
 def _join_citation(db, f, source):
-    """A listing can prove that a path is an already archived early citation."""
+    """Merge a path with an earlier citation for the same container file."""
     for other, src in _outputs(db, f["turn"]):
         if f["id"] == other["id"] or _key(src) != _key(source):
             continue
@@ -392,8 +388,8 @@ async def archive(db, api, id):
         return
 
     def record(size, checksum):
-        # Commit evidence of the fully received bytes BEFORE the rename.
-        # Recovery can then validate either side of that atomic operation.
+        # Persist size and digest before the rename so recovery can verify
+        # either the temporary file or the final copy.
         latest = db.row("files", id)
         if not latest or json.loads(latest["source"]).get("expected") not in (
             None,
@@ -421,8 +417,8 @@ async def archive(db, api, id):
     except ProviderError as exc:
         if exc.status != 404 or not source.get("cid") or "expected" in source:
             raise
-        # A transient citation ID can change at publication. Never replace
-        # an ID already resolved by listing, or guess across directories.
+        # A citation ID can change at publication. Only an exact path in
+        # the same container can replace an unresolved ID.
         paths = set(links(turn["answer"]))
         path = source.get("path")
         if not path or path not in paths:
@@ -439,7 +435,7 @@ async def archive(db, api, id):
 
 
 async def recover_output(db, f):
-    """A process exit between the last block and 'ready' need not lose a file."""
+    """Recover a complete transfer interrupted before the ready state was saved."""
     if not f["sha"] or not f["size"]:
         return False
     path = db.path(f)

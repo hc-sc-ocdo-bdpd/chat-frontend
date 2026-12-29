@@ -38,7 +38,7 @@ def pair(fake, text=PAIR, annotations=None):
 
 
 def inline(data):
-    """Apply the shipped Markdown.tsx local() lookup, not file order."""
+    """Mirror the per-turn filename lookup in Markdown.tsx."""
     turn = data["turns"][0]
     files = [
         f
@@ -121,7 +121,7 @@ def test_unqualified_listing_and_late_citation_cannot_guess_directory(client, fa
     assert list(inline(data)) == [None, None]
     assert all(f["status"] == "failed" for f in data["files"])
 
-    # A delayed annotation would formerly satisfy *either* link by basename.
+    # A late citation without a directory cannot identify either path.
     fake.listing.clear()
     fake.stream = (
         "data: "
@@ -144,7 +144,7 @@ def citation(fid):
 
 
 def test_mixed_cited_and_uncited_with_same_name(client, fake):
-    # Listing confirms the bare citation belongs to the SECOND link.
+    # The container listing associates the citation with the second link.
     pair(
         fake,
         PAIR + " [Again](sandbox:/mnt/data/before/report.csv)",
@@ -271,7 +271,7 @@ def test_unsaved_replacement_does_not_silently_supply_an_older_version(client, f
     fake.result = answer("OK")
     wait_for(client, send(client, chat=chat, prompt="Review latest", options=options))
     assert "file_ids" not in fake.created[-1]["tools"][0]["container"]
-    # Deliberately re-enabling the older version still works.
+    # Explicit selection restores the previous file to the request.
     client.patch("/api/files/" + old["id"], json={"active": True}).raise_for_status()
     wait_for(client, send(client, chat=chat, prompt="Review original", options=options))
     assert fake.created[-1]["tools"][0]["container"]["file_ids"] == ["file-1"]

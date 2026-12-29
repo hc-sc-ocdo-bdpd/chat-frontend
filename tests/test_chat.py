@@ -1,4 +1,4 @@
-"""Exercise the release with the real database, queue and HTTP encoder."""
+"""Integration tests for chat requests, queue processing and persistence."""
 
 import io
 import json

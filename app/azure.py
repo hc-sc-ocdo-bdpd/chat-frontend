@@ -15,7 +15,7 @@ from .config import Deployment, Options
 
 
 def foundry_tls(ca_file: Path, issues: list[str]) -> ssl.SSLContext:
-    """Keep HTTPX's normal trust roots and optionally trust the local IT bundle."""
+    """Extend the default HTTPX trust store with an optional CA bundle."""
     context = httpx.create_ssl_context()
     try:
         if ca_file.is_file():
@@ -95,8 +95,8 @@ def request_body(
     file_ids: list[str],
 ):
     dep.model.validate_options(options)
-    # Keep the first response ID recoverable, even after a server restart. Long
-    # persistent tasks start by polling to avoid the Azure background + SSE latency.
+    # Stored responses support recovery by ID. Persistent jobs use polling
+    # to avoid the latency of background streaming.
     body = {
         "model": dep.model.id,
         "input": history,

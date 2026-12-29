@@ -35,7 +35,7 @@ function Code({ children }: { children?: ReactNode }) {
     </div>
   )
 }
-// Foundry models use both TeX and dollar delimiters. Leave code samples alone.
+// Normalize TeX delimiters outside code spans and fenced blocks.
 function normalizeMath(value: string) {
   return value
     .split(/(`{3}[\s\S]*?`{3}|~~~[\s\S]*?~~~|`[^`\n]*`)/g)

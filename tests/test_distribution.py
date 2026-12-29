@@ -1,4 +1,4 @@
-"""Offline Docker release checks. No registry or live deployment is needed."""
+"""Offline checks for bundled packages, web assets, TLS and release metadata."""
 
 import hashlib
 import json
@@ -52,7 +52,7 @@ def test_invalid_or_missing_ca_preserves_verification(tmp_path):
 
 
 def test_optional_ca_adds_trust_without_replacing_the_defaults(tmp_path, monkeypatch):
-    # Stand in for a company CA with a second public certificate, no keys.
+    # The second public certificate represents the optional CA.
     ca = tmp_path / "organization.pem"
     issues = []
     certs = foundry_tls(ca, issues).get_ca_certs(binary_form=True)
