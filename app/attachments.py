@@ -6,115 +6,49 @@ import asyncio
 import json
 import re
 import time
-from hashlib import sha256
-from pathlib import Path
-from tempfile import TemporaryDirectory
+from functools import lru_cache
+from hashlib import file_digest, sha256
 from urllib.parse import unquote
 from zipfile import ZipFile
 
-from .azure import ProviderError
+from . import sandbox
+from .azure import ProviderError, segment
+from .sandbox import clean, links, unique_name
 from .store import pack, uid
 
 MB = 1024**2
-IMAGES = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
-DOCUMENTS = {".pdf", ".doc", ".docx", ".ppt", ".pptx", ".rtf", ".odt"}
-# Spreadsheets and archives need Python access to the full file.
-CODE_TYPES = {
-    ".c",
-    ".cs",
-    ".cpp",
-    ".csv",
-    ".doc",
-    ".docx",
-    ".html",
-    ".java",
-    ".json",
-    ".md",
-    ".pdf",
-    ".php",
-    ".pptx",
-    ".py",
-    ".rb",
-    ".tex",
-    ".txt",
-    ".css",
-    ".js",
-    ".sh",
-    ".ts",
-    ".jpeg",
-    ".jpg",
-    ".gif",
-    ".pkl",
-    ".png",
-    ".tar",
-    ".xlsx",
-    ".xml",
-    ".zip",
-}
-TEXT_TYPES = {
-    ".json",
-    ".md",
-    ".markdown",
-    ".txt",
-    ".xml",
-    ".yml",
-    ".yaml",
-    ".toml",
-    ".html",
-    ".css",
-    ".js",
-    ".ts",
-    ".jsx",
-    ".tsx",
-    ".py",
-    ".sh",
-    ".ps1",
-    ".go",
-    ".kt",
-    ".java",
-    ".c",
-    ".cs",
-    ".cpp",
-    ".h",
-    ".rb",
-    ".rs",
-    ".swift",
-    ".sql",
-    ".log",
-    ".tex",
-    ".rst",
-    ".r",
-    ".diff",
-    ".patch",
-    ".svg",
-    ".vue",
-    ".ini",
-    ".mjs",
-    ".svelte",
-}
 
 
-def clean(name):
-    result = re.sub(
-        r"[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]",
-        "",
-        name.replace("\\", "/").split("/")[-1],
-    ).strip(" .")
-    return result[-200:] or "attachment"
+@lru_cache(maxsize=1024)
+def _digest(path, stamp):
+    # Reuse a verification only for the same local file and filesystem stamp.
+    with path.open("rb") as stream:
+        return file_digest(stream, "sha256").hexdigest()
 
 
-def unique_name(name, used):
-    candidate = clean(name)
-    base = Path(candidate)
-    n = 2
-    while candidate.casefold() in used:
-        candidate = f"{base.stem} ({n}){base.suffix}"
-        n += 1
-    used.add(candidate.casefold())
-    return candidate
+def checked(path, f, *, verify=True):
+    """Run in a worker, including for cache hits and archives. Old imports may lack SHA."""
+    try:
+        stat = path.stat()
+        if path.is_file() and stat.st_size == f["size"]:
+            stamp = (
+                stat.st_dev,
+                stat.st_ino,
+                stat.st_size,
+                stat.st_mtime_ns,
+                stat.st_ctime_ns,
+            )
+            if not verify or not f["sha"] or _digest(path, stamp) == f["sha"].lower():
+                return path
+    except OSError:
+        pass
+    raise ValueError(
+        f"Local file “{f['name']}” is missing or changed. Restore it from backup "
+        "or exclude it before sending."
+    )
 
 
-async def save_bytes(path, stream, maximum, expected=None):
+async def save_bytes(path, stream, maximum, expected=None, *, completed=None):
     size = 0
     digest = sha256()
     tmp = path.with_suffix(".part")
@@ -130,10 +64,13 @@ async def save_bytes(path, stream, maximum, expected=None):
             raise ValueError("File transfer ended early. Try again.")
         if not size:
             raise ValueError("This file is empty.")
+        checksum = digest.hexdigest()
+        if completed:
+            completed(size, checksum)
         tmp.replace(path)
     finally:
         tmp.unlink(missing_ok=True)
-    return size, digest.hexdigest()
+    return size, checksum
 
 
 def bundle(path, members):
@@ -145,145 +82,6 @@ def bundle(path, members):
         raise ValueError(
             "The combined archive exceeds 512 MB. Send fewer files at once."
         )
-
-
-async def upload_cached(db, api, resource, f, path, name):
-    cached = db.one(
-        "SELECT * FROM uploads WHERE file=? AND resource=?", f["id"], resource
-    )
-    if cached and name == f["name"]:
-        if time.time() - cached["checked"] < 300:
-            return cached["remote"]
-        try:
-            await api.get("files/" + cached["remote"])
-        except ProviderError as err:
-            if err.status not in (404, 410):
-                raise
-        else:
-            with db.db:
-                db.db.execute(
-                    "UPDATE uploads SET checked=? WHERE file=? AND resource=?",
-                    (time.time(), f["id"], resource),
-                )
-            return cached["remote"]
-    remote = await api.upload(path, name)
-    if name == f["name"]:
-        with db.db:
-            db.db.execute(
-                "INSERT OR REPLACE INTO uploads VALUES(?,?,?,?)",
-                (f["id"], resource, remote, time.time()),
-            )
-    return remote
-
-
-async def prepare(db, api, turn, options):
-    files = [db.row("files", i) for i in json.loads(turn["context"])]
-    parts = []
-    ids = []
-    descriptions = []
-    used = set()
-    inline_budget = 384 * 1024
-    file_budget = 49 * MB
-    with TemporaryDirectory(dir=db.data) as tmp:
-        grouped = []
-        for i, f in enumerate(files):
-            if not f or f["status"] != "ready" or not db.path(f).is_file():
-                raise ValueError(
-                    "A selected file is missing. Check the files in this chat."
-                )
-            path = db.path(f)
-            name = unique_name(f["name"], used)
-            ext = Path(name).suffix.lower()
-            db.checkpoint(
-                turn["id"], stage=f"Preparing {i + 1} of {len(files)} · {name}"
-            )
-            if len(files) > 50:
-                grouped.append((name, path))
-                continue
-            if ext in TEXT_TYPES and f["size"] <= inline_budget:
-                try:
-                    text = path.read_text("utf-8-sig")
-                    if "\x00" not in text:
-                        parts.append(
-                            {
-                                "type": "input_text",
-                                "text": f"Attached text file {json.dumps(name)}:\n{text}\n[End of file]",
-                            }
-                        )
-                        inline_budget -= f["size"]
-                        if not options.code:
-                            continue
-                except UnicodeError:
-                    pass
-            direct = ext in IMAGES | DOCUMENTS and f["size"] < file_budget
-            if not direct and not options.code:
-                raise ValueError(
-                    f"Enable Code Interpreter to use {name}, or exclude it from this chat."
-                )
-            if not direct and ext not in CODE_TYPES:
-                grouped.append((name, path))
-                continue
-            try:
-                remote = await upload_cached(db, api, turn["resource"], f, path, name)
-            except ProviderError as exc:
-                if (
-                    options.code
-                    and exc.status == 400
-                    and "extension" in str(exc).lower()
-                ):
-                    grouped.append((name, path))
-                    continue
-                raise
-            if direct:
-                file_budget -= f["size"]
-                parts.append(
-                    {
-                        "type": "input_image" if ext in IMAGES else "input_file",
-                        "file_id": remote,
-                    }
-                )
-            else:
-                ids.append(remote)
-                descriptions.append(name)
-        if grouped:
-            if not options.code:
-                raise ValueError("Enable Code Interpreter for this group of files.")
-            name = unique_name("attachments.zip", used)
-            db.checkpoint(
-                turn["id"], stage=f"Packing {len(grouped)} files for analysis"
-            )
-            path = Path(tmp) / name
-            await asyncio.to_thread(bundle, path, grouped)
-            ids.append(await api.upload(path, name))
-            descriptions.append(
-                name + " containing " + ", ".join(n for n, _ in grouped)
-            )
-    if descriptions:
-        parts.append(
-            {
-                "type": "input_text",
-                "text": "Files available in Code Interpreter: "
-                + json.dumps(descriptions, ensure_ascii=False),
-            }
-        )
-    parts.append(
-        {
-            "type": "input_text",
-            "text": turn["prompt"] or "Please review the attached files.",
-        }
-    )
-    return parts, ids
-
-
-def links(text):
-    # Only parse sandbox destinations. Ignore arbitrary absolute paths in prose or code.
-    for match in re.finditer(
-        r"(?:sandbox:|\]\(<?)(/mnt/data/[^\n<>]+?)(?=\)(?:[\s.,;:!?*]|$)|>|\n|$)",
-        text or "",
-    ):
-        path = unquote(match[1]).rstrip(" .")
-        if ".." not in Path(path).parts and path != "/mnt/data/":
-            yield path
 
 
 def extract(response):
@@ -301,13 +99,15 @@ def extract(response):
             containers.append(item["container_id"])
         if kind != "message":
             continue
-        for block in item.get("content", []):
+        for block in item.get("content") or []:
             if not isinstance(block, dict):
                 continue
             text = block.get("text") or block.get("refusal")
             if text:
                 answers.append(text)
-            for ann in block.get("annotations", []):
+            for ann in block.get("annotations") or []:
+                if not isinstance(ann, dict):
+                    continue
                 if ann.get("type") == "url_citation" and re.match(
                     "^https?://", ann.get("url", "")
                 ):
@@ -321,17 +121,37 @@ def extract(response):
                     cid = ann.get("container_id")
                     if cid and cid not in containers:
                         containers.append(cid)
-                    targets = list(links(text))
-                    name = ann.get("filename") or ann.get("path")
-                    if not name and len(targets) == 1:
-                        name = targets[0]
-                    citations.append(
-                        {
-                            "cid": cid,
-                            "fid": ann["file_id"],
-                            "name": clean(unquote(name or ann["file_id"])),
+                    raw = ann.get("path") or ann.get("filename") or ""
+                    name = clean(unquote(raw)) if raw else None
+                    if not name:
+                        targets = set(links(text))
+                        if len(targets) == 1:
+                            name = clean(next(iter(targets)))
+                    source = {
+                        "cid": cid,
+                        "fid": ann["file_id"],
+                        "name": name or clean(ann["file_id"]),
+                    }
+                    start, end = ann.get("start_index"), ann.get("end_index")
+                    if "/" in raw:
+                        path = sandbox.address(raw, relative=True)
+                        if path:
+                            source["path"] = path
+                        else:
+                            # A contradictory path is not a bare filename hint.
+                            source["unbound"] = True
+                    elif text and isinstance(start, int) and isinstance(end, int):
+                        # Only use offsets that actually enclose a unique target.
+                        enclosed = {
+                            p
+                            for a, b, p, _ in sandbox.destinations(text)
+                            if p and 0 <= start <= a and b <= end <= len(text)
                         }
-                    )
+                        if len(enclosed) == 1:
+                            path = enclosed.pop()
+                            if not name or clean(path) == name:
+                                source.update(path=path, name=clean(path))
+                    citations.append(source)
     return {
         "answer": "\n\n".join(answers),
         "summary": "\n\n".join(summaries),
@@ -341,102 +161,201 @@ def extract(response):
     }, citations
 
 
+def _outputs(db, turn_id):
+    for row in db.all(
+        """SELECT * FROM files WHERE turn=? AND kind='output'
+           AND source IS NOT NULL ORDER BY created,rowid""",
+        turn_id,
+    ):
+        yield row, json.loads(row["source"])
+
+
+def _key(source):
+    return source.get("cid"), source.get("fid")
+
+
 def register_outputs(db, turn, citations, final):
-    """Record exact citation IDs before any I/O. Resolve uncited paths only in this response."""
-    existing = [
-        (f, json.loads(f["source"]))
-        for f in db.all(
-            "SELECT * FROM files WHERE turn=? AND kind='output' AND source IS NOT NULL",
-            turn["id"],
-        )
-    ]
-    candidates = list(citations)
-    containers = json.loads(turn["containers"])
-    if final and json.loads(turn["options"]).get("code"):
-        for path in dict.fromkeys(links(turn["answer"])):
-            name = clean(path)
-            matching = [
-                c for c in candidates + [s for _, s in existing] if c["name"] == name
-            ]
-            if not matching:
-                candidates.append(
-                    {"name": name, "path": path, "containers": containers}
-                )
-    with db.db:
-        for source in candidates:
-            if any(
-                (
-                    source.get("fid")
-                    and (s.get("fid"), s.get("cid"))
-                    == (source["fid"], source.get("cid"))
-                )
-                or (source.get("path") and source["path"] == s.get("path"))
-                for _, s in existing
-            ):
+    """IDs identify citations; full paths identify uncited links. Never zip by order."""
+    entries = list(_outputs(db, turn["id"]))
+    cited = {_key(s): s for _, s in entries if s.get("fid")}
+    for citation in citations:
+        key = _key(citation)
+        if key not in cited:
+            cited[key] = dict(citation)
+            entries.append((None, cited[key]))
+        elif not cited[key].get("path") and (
+            citation.get("path") or cited[key]["name"] == clean(citation["fid"])
+        ):
+            # Annotation-added events can carry just the provider ID; later
+            # item/completion frames supply the usable name for that same ID.
+            cited[key].update(citation)
+
+    paths = dict.fromkeys(links(turn["answer"])) if final else {}
+    groups = sandbox.by_name(paths)
+    if paths:
+        # A sole, unqualified citation can identify a sole root link. Nested
+        # paths or conflicting names require path evidence from the container.
+        claimed = {s["path"] for _, s in entries if s.get("path")}
+        containers = json.loads(turn["containers"])
+        for path in paths:
+            if path in claimed:
                 continue
-            id = uid()
+            name = clean(path)
+            matches = [s for s in cited.values() if s["name"] == name]
+            strict = path != sandbox.ROOT + name or len(groups[name]) > 1
+            if (
+                not strict
+                and len(matches) == 1
+                and not matches[0].get("path")
+                and not matches[0].get("unbound")
+            ):
+                matches[0]["path"] = path
+            elif json.loads(turn["options"]).get("code"):
+                source = {
+                    "name": name,
+                    "path": path,
+                    "containers": containers,
+                    "strict": strict or bool(matches),
+                }
+                entries.append((None, source))
+
+    used = {f["name"].casefold() for f, _ in entries if f}
+    saving = []
+    with db.db:
+        for f, source in entries:
+            if f:
+                if pack(source) != f["source"]:
+                    used.discard(f["name"].casefold())
+                    db.update(
+                        "files",
+                        f["id"],
+                        source=pack(source),
+                        name=sandbox.download_name(source, groups, used),
+                    )
+                if f["status"] == "saving":
+                    saving.append(f["id"])
+                continue
+            file_id = uid()
             db.insert(
                 "files",
-                id=id,
+                id=file_id,
                 chat=turn["chat"],
                 turn=turn["id"],
                 kind="output",
                 status="saving",
-                name=source["name"],
-                path="files-v2/" + id,
+                name=sandbox.download_name(source, groups, used),
+                path="files-v2/" + file_id,
                 source=pack(source),
                 size=0,
                 active=0,
                 created=time.time(),
             )
-            existing.append((db.row("files", id), source))
-    return [f["id"] for f, _ in existing if f["status"] == "saving"]
+            saving.append(file_id)
+        if final and entries:
+            # Never silently supply yesterday's result under today's name while
+            # its replacement is pending or failed. Originals and the user's
+            # ability to explicitly include the older copy are unaffected.
+            db.db.execute(
+                """UPDATE files SET active=0 WHERE chat=? AND kind='output'
+                   AND active=1 AND turn IS NOT ? AND EXISTS (
+                     SELECT 1 FROM files newer WHERE newer.turn=? AND newer.kind='output'
+                     AND newer.name=files.name AND newer.created>files.created
+                   )""",
+                (turn["chat"], turn["id"], turn["id"]),
+            )
+    return saving
 
 
-async def listed_file(api, source):
-    matches = []
-    for cid in source.get("containers") or []:
+class AmbiguousLink(ValueError):
+    """Only a manual recheck should retry contradictory evidence."""
+
+
+AMBIGUOUS = "More than one file could match this link. No file was substituted."
+
+
+async def listed_file(api, source, targets):
+    matches = {}
+    claims = {}
+    unresolved = set()
+    wanted = source["path"]
+    root = sandbox.ROOT + source["name"]
+    strict = (
+        source.get("strict")
+        or wanted != root
+        or len(sandbox.by_name(targets)[source["name"]]) > 1
+    )
+    for cid in dict.fromkeys(source.get("containers") or []):
         async for item in api.listing(cid):
-            path = unquote(item.get("path") or item.get("filename") or "")
-            if item.get("source") == "user" or not path:
+            if item.get("source") == "user":
                 continue
-            # Azure may prefix a published path with the ID of that specific file.
-            candidate = Path(path)
-            name = candidate.name.removeprefix(item["id"] + "-")
-            if not name:
+            raw = item.get("path") or item.get("filename") or ""
+            path = sandbox.address(raw, relative=True)
+            if not path:
                 continue
-            path = str(candidate.with_name(name))
-            if path == source.get("path") or (
-                "/" not in path and name == source["name"]
-            ):
-                matches.append(
-                    dict(source, cid=cid, fid=item["id"], expected=item.get("bytes"))
-                )
-    if len(matches) == 1:
-        return matches[0]
-    if matches:
-        raise ValueError(
-            "More than one file matches this link. No file was substituted."
-        )
+            fid = segment(item["id"])
+            # Azure sometimes prefixes the final component with this exact ID.
+            prefix, _, name = path.rpartition("/")
+            plain = prefix + "/" + name.removeprefix(fid + "-")
+            claims.setdefault((cid, fid), set()).update({path, plain} & targets)
+            if "/" not in raw and strict and root in (path, plain):
+                unresolved.add((cid, fid))
+                continue
+            if wanted not in (path, plain):
+                continue
+            matches[cid, fid] = dict(
+                source, cid=cid, fid=fid, expected=item.get("bytes")
+            )
+    if (
+        len(matches) > 1
+        or unresolved.difference(matches)
+        or any(len(claims[key]) > 1 for key in matches)
+    ):
+        raise AmbiguousLink(AMBIGUOUS)
+    return next(iter(matches.values()), None)
 
 
 async def resolve(api, source, turn):
     if source.get("fid"):
         return source
-    match = await listed_file(api, source)
+    targets = set(links(turn["answer"]))
+    try:
+        match = await listed_file(api, source, targets)
+    except ProviderError as exc:
+        if exc.status not in {404, 410} or not turn["response"]:
+            raise
+        # A late exact citation may still be available without a listing.
+        match = None
     if match:
         return match
-    # In some streams the annotations are published after response.completed.
-    # Query only the already billed response. Do not ask a model to recreate bytes.
+    # Late annotations must refer to the same stored response, not just a
+    # similarly named file. In particular a bare name cannot resolve siblings.
     if turn["response"]:
-        saved = await api.get("responses/" + turn["response"])
+        saved = await api.get("responses/" + segment(turn["response"]))
+        if saved.get("id") and saved["id"] != turn["response"]:
+            raise ProviderError("Response identifier changed during recovery.")
         fields, citations = extract(saved)
-        matches = [c for c in citations if c["name"] == source["name"]]
+        targets.update(links(fields["answer"]))
+        matches = {_key(c): c for c in citations if c.get("path") == source["path"]}
+        same_name = [c for c in citations if c["name"] == source["name"]]
+        if (
+            not matches
+            and not source.get("strict")
+            and (
+                source["path"] == sandbox.ROOT + source["name"]
+                and sandbox.by_name(targets)[source["name"]] == {source["path"]}
+                and all(not c.get("path") and not c.get("unbound") for c in same_name)
+            )
+        ):
+            matches = {_key(c): c for c in same_name}
         if len(matches) == 1:
-            return {**source, **matches[0]}
-        if not source["containers"] and fields["containers"] != "[]":
+            return {**source, **next(iter(matches.values()))}
+        if matches:
+            raise AmbiguousLink(AMBIGUOUS)
+        known = source.get("containers", [])
+        containers = list(dict.fromkeys(known + json.loads(fields["containers"])))
+        if containers != known:
             match = await listed_file(
-                api, {**source, "containers": json.loads(fields["containers"])}
+                api, {**source, "containers": containers}, targets
             )
             if match:
                 return match
@@ -445,10 +364,46 @@ async def resolve(api, source, turn):
     )
 
 
+def _join_citation(db, f, source):
+    """A listing can prove that a path is an already archived early citation."""
+    for other, src in _outputs(db, f["turn"]):
+        if f["id"] == other["id"] or _key(src) != _key(source):
+            continue
+        if src.get("path") and src["path"] != source["path"]:
+            raise AmbiguousLink(AMBIGUOUS)
+        if other["status"] == "ready" and source.get("expected") not in (
+            None,
+            other["size"],
+        ):
+            raise AmbiguousLink(AMBIGUOUS)
+        with db.db:
+            db.update("files", other["id"], source=pack(source), name=f["name"])
+            db.db.execute("DELETE FROM files WHERE id=?", (f["id"],))
+        return True
+    return False
+
+
 async def archive(db, api, id):
     f = db.row("files", id)
     turn = db.row("turns", f["turn"])
-    source = await resolve(api, json.loads(f["source"]), turn)
+    original = json.loads(f["source"])
+    source = await resolve(api, original, turn)
+    if not original.get("fid") and _join_citation(db, f, source):
+        return
+
+    def record(size, checksum):
+        # Commit evidence of the fully received bytes BEFORE the rename.
+        # Recovery can then validate either side of that atomic operation.
+        latest = db.row("files", id)
+        if not latest or json.loads(latest["source"]).get("expected") not in (
+            None,
+            size,
+        ):
+            raise ValueError("File transfer ended early. Try again.")
+        if f["sha"] and f["sha"] != checksum:
+            raise ValueError("The published file changed. No file was substituted.")
+        with db.db:
+            db.update("files", id, size=size, sha=checksum)
 
     async def download(src):
         with db.db:
@@ -458,25 +413,58 @@ async def archive(db, api, id):
             api.download(src.get("cid"), src["fid"]),
             512 * MB,
             src.get("expected"),
+            completed=record,
         )
 
     try:
-        size, digest = await download(source)
+        await download(source)
     except ProviderError as exc:
-        if exc.status != 404 or not source.get("cid"):
+        if exc.status != 404 or not source.get("cid") or "expected" in source:
             raise
-        # A transient citation ID can be replaced when Azure publishes a file.
-        # Require a single exact path in this response's own container.
-        paths = [p for p in links(turn["answer"]) if clean(p) == source["name"]]
-        if len(paths) != 1:
+        # A transient citation ID can change at publication. Never replace
+        # an ID already resolved by listing, or guess across directories.
+        paths = set(links(turn["answer"]))
+        path = source.get("path")
+        if not path or path not in paths:
             raise
         alt = await listed_file(
             api,
-            {"name": source["name"], "path": paths[0], "containers": [source["cid"]]},
+            {"name": source["name"], "path": path, "containers": [source["cid"]]},
+            paths,
         )
         if not alt or alt["fid"] == source["fid"]:
             raise
-        size, digest = await download(alt)
+        await download(alt)
+    finish_output(db, id)
+
+
+async def recover_output(db, f):
+    """A process exit between the last block and 'ready' need not lose a file."""
+    if not f["sha"] or not f["size"]:
+        return False
+    path = db.path(f)
+    tmp = path.with_suffix(".part")
+    for candidate in (path, tmp):
+        try:
+            await asyncio.to_thread(checked, candidate, f)
+        except ValueError:
+            continue
+        if not db.row("files", f["id"]):
+            return True
+        if candidate == tmp:
+            tmp.replace(path)
+        else:
+            tmp.unlink(missing_ok=True)
+        finish_output(db, f["id"])
+        return True
+    tmp.unlink(missing_ok=True)
+    return False
+
+
+def finish_output(db, id):
+    f = db.row("files", id)
+    if not f:
+        return
     with db.db:
         # Only the latest output of a given name is included on the next turn.
         db.db.execute(
@@ -484,7 +472,7 @@ async def archive(db, api, id):
             (f["chat"], f["name"], f["created"]),
         )
         newer = db.one(
-            "SELECT 1 FROM files WHERE chat=? AND name=? AND kind='output' AND created>? AND status='ready'",
+            "SELECT 1 FROM files WHERE chat=? AND name=? AND kind='output' AND created>?",
             f["chat"],
             f["name"],
             f["created"],
@@ -493,8 +481,6 @@ async def archive(db, api, id):
             "files",
             id,
             status="ready",
-            size=size,
-            sha=digest,
             error=None,
             active=0 if newer else 1,
         )

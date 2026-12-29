@@ -193,9 +193,13 @@ class Azure:
             data = await self.get(f"containers/{segment(cid)}/files", **args)
             for item in data.get("data", []):
                 yield item
-            if not data.get("has_more") or not data.get("data"):
+            if not data.get("has_more"):
                 return
+            if not data.get("data"):
+                break
             after = data["data"][-1]["id"]
+        # An incomplete listing cannot establish uniqueness.
+        raise ProviderError("Foundry returned an incomplete container file listing.")
 
     async def download(self, cid, fid):
         prefix = f"containers/{segment(cid)}/" if cid else ""

@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+import unicodedata
 import uuid
 from pathlib import Path
 
+from . import sandbox
 from .legacy import import_history
 
 ACTIVE = ("preparing", "submitting", "running", "cancelling")
@@ -40,7 +42,15 @@ CREATE INDEX IF NOT EXISTS by_turn ON files(turn);
 CREATE TABLE IF NOT EXISTS uploads(
  file TEXT REFERENCES files(id) ON DELETE CASCADE, resource TEXT, remote TEXT, checked REAL,
  PRIMARY KEY(file, resource));
+CREATE TABLE IF NOT EXISTS upload_variants(
+ file TEXT REFERENCES files(id) ON DELETE CASCADE, resource TEXT, signature TEXT,
+ remote TEXT, checked REAL, PRIMARY KEY(file, resource));
 """
+
+
+def fold(value):
+    # SQLite's built-in lower() only folds ASCII.
+    return unicodedata.normalize("NFC", value or "").casefold()
 
 
 def uid():
@@ -70,7 +80,7 @@ def public_file(f):
     }
 
 
-def public_turn(row):
+def public_turn(row, outputs=()):
     t = {
         k: v
         for k, v in row.items()
@@ -78,6 +88,9 @@ def public_turn(row):
     }
     for key in ("options", "inputs", "refs", "usage"):
         t[key] = json.loads(t[key]) if t[key] else None
+    t["answer"] = sandbox.present(
+        row["answer"], outputs, final=row["state"] not in ACTIVE
+    )
     t["recoverable"] = bool(row["response"] and row["state"] == "interrupted")
     return t
 
@@ -89,6 +102,7 @@ class Store:
         self.blobs.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(data / "chat-v2.sqlite3", timeout=10)
         self.db.row_factory = sqlite3.Row
+        self.db.create_function("fold", 1, fold, deterministic=True)
         self.db.executescript(
             "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;" + SCHEMA
         )
@@ -97,7 +111,12 @@ class Store:
                 import_history(self)
                 self.db.execute("INSERT INTO meta VALUES ('imported','yes')")
         for f in self.blobs.glob("*.part"):
-            f.unlink(missing_ok=True)
+            if not self.one(
+                """SELECT 1 FROM files WHERE id=? AND kind='output'
+                   AND status='saving' AND sha IS NOT NULL AND size>0""",
+                f.stem,
+            ):
+                f.unlink(missing_ok=True)
         self.sweep()
 
     def all(self, query, *values):
@@ -162,32 +181,33 @@ class Store:
          ('preparing','submitting','running','cancelling')) AS running FROM chats c"""
         if search:
             return self.all(
-                query
-                + """ WHERE instr(lower(c.title),lower(?)) OR EXISTS
-              (SELECT 1 FROM turns WHERE chat=c.id AND (instr(lower(prompt),lower(?)) OR instr(lower(answer),lower(?))))
-              ORDER BY pinned DESC,updated DESC LIMIT 120""",
-                search,
-                search,
-                search,
+                query + """ WHERE instr(fold(c.title), ?1)
+                  OR EXISTS (SELECT 1 FROM files f WHERE f.chat=c.id AND instr(fold(f.name), ?1))
+                  OR EXISTS (SELECT 1 FROM projects p WHERE p.id=c.project AND instr(fold(p.name), ?1))
+                  OR EXISTS (SELECT 1 FROM files f WHERE f.project=c.project AND instr(fold(f.name), ?1))
+                  OR EXISTS (SELECT 1 FROM turns t WHERE t.chat=c.id
+                             AND (instr(fold(t.prompt), ?1) OR instr(fold(t.answer), ?1)))
+                  ORDER BY pinned DESC,updated DESC LIMIT 120""",
+                fold(search),
             )
         return self.all(query + " ORDER BY pinned DESC,updated DESC")
 
     def detail(self, id):
         chat = self.row("chats", id)
+        files = self.all("SELECT * FROM files WHERE chat=? ORDER BY created,rowid", id)
+        outputs = {}
+        for f in files:
+            if f["kind"] == "output":
+                outputs.setdefault(f["turn"], []).append(f)
         return dict(
             **chat,
             turns=[
-                public_turn(t)
+                public_turn(t, outputs.get(t["id"], ()))
                 for t in self.all(
                     "SELECT * FROM turns WHERE chat=? ORDER BY started,rowid", id
                 )
             ],
-            files=[
-                public_file(f)
-                for f in self.all(
-                    "SELECT * FROM files WHERE chat=? ORDER BY created", id
-                )
-            ],
+            files=[public_file(f) for f in files],
         )
 
     def busy(self, chat=None, project=None):

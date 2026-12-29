@@ -1,16 +1,18 @@
-# Foundry Chat
+# Foundry Chat v2.2
 
 A single-user chat app for OpenAI deployments on Microsoft Foundry. The browser talks only to a local Python service. The release includes the React and TypeScript source, the built UI and the Python packages for Docker. Fonts, Markdown, code highlighting and math are served locally.
 
-## Updating from v2 or recovering from an npm build failure
+## Updating from v2 or v2.1 (Windows / Docker Desktop)
 
-1. Keep your existing `.env` and `data/` and back them up before replacing files. If the app is already running, let work finish and run `docker compose down` first.
-2. Copy the **contents** of the extracted `chat-frontend` folder over the existing project, including `Dockerfile`, `.dockerignore`, `docker-compose.yml` and `vendor/`. The new Dockerfile starts with `FROM python:3.12-slim`. Seeing `RUN npm ci` in the build log means Docker is still using the old file.
-3. From the folder with `docker-compose.yml` and your existing `.env`, run `docker compose up --build -d`. Open [localhost:3000](http://localhost:3000) or your configured port.
+1. Let replies and downloads finish. From your **old** folder run `docker compose down`. Back up the whole folder, especially the hidden `.env`, `data/` and any custom `certs/organization.pem`.
+2. Extract `chat-frontend-v2.2.zip` into a **new location**. Copy your old `.env` and the **entire** `data/` next to the new `docker-compose.yml`. If used, copy the corporate PEM into the new `certs/` directory. Keep the new source and `vendor/` together. Don't copy an old Dockerfile or replace your `.env` with `.env.example`.
+3. Open PowerShell in the new `chat-frontend` folder and run `docker compose up --build -d`. Open [localhost:3000](http://localhost:3000) at the same host and port as before for browser drafts/preferences. [Local health](http://localhost:3000/api/health) should report version `2.2.0`. Adjust the port for `APP_PORT`.
+
+This release uses the same `data/chat-v2.sqlite3` and `files-v2/`. It adds a cache table automatically. No manual migration or reset is needed. To roll back, stop the app and use your pre-upgrade backup. See [what changed and how it was tested](RELEASE.md).
 
 Docker uses Linux containers on x86-64 or ARM64. The only image it needs to pull is `python:3.12-slim` if missing. The package installation runs with networking disabled, verifies the included wheel checksums and uses no package registries. Keep TLS verification enabled. A certificate error **pulling the base image** requires configuring Docker's trust settings with your IT team.
 
-## Upgrade from the original repo
+## Upgrade from the original (pre-v2) repo
 
 1. Let existing runs and file transfers finish. Stop the old app with `docker compose down`.
 2. **Back up your entire old folder, especially the hidden `.env` and all of `data/`.** Keep the backup outside the repo. Extract the new `chat-frontend/` directory into a clean location. For an existing Git checkout, replace the tracked files with the contents of that directory, including dotfiles. Keep your `.git` directory.
@@ -74,22 +76,40 @@ AZURE_OPENAI_DEPLOYMENT_2=gpt-6.2-sol
 
 The UI and request validator share [config/models.json](config/models.json). A future compatible model can reuse a profile with a single entry and a Docker rebuild. The app does not probe paid features or guess the underlying model of arbitrary aliases.
 
+If a deployment is missing, check **Settings** for setup problems. Invalid entries are left out rather than preventing access to local history. Duplicate deployment names must be fixed before either entry can be used. Duplicate *labels* get a distinguishing suffix in the menus. Check the selected deployment when returning to a chat after changing `.env`.
+
 ## Persistent reasoning and ordinary long replies
 
 For **GPT-6.3 Astra**, open the brain menu beside **+**, select **Persistent**, and send one message. A banner lets you switch it off before sending. This experimental mode can spend up to 24 hours on one task and may cost substantially more. It can finish earlier. The service can still apply quotas, output caps or other limits. The app sends the hosted clock tool and `reasoning.experimental.persistent.deadline="24h"`, omitting fixed effort. It shows the service's deadline when returned. Your next message goes back to regular reasoning.
 
 All replies run independently of the browser. Normal turns request background streaming. Persistent turns start in background polling mode. The service records the response ID and progress in SQLite. A dropped provider stream or server restart switches to GET requests for that same response. Reopening the browser attaches to the existing job. Stop requests cancellation at Foundry once an ID is available. If the connection breaks before Foundry returns an ID, the app reports the ambiguity. An unconfirmed run can still incur charges.
 
-**Check response** retrieves an existing job. **Edit and retry** puts the message back in the composer for you to review. Only sending creates a new generation. There are no automatic paid continuations. If a provider cuts off a reply, the partial answer and reason are retained. If streaming is unreliable on your Azure deployment, set `AZURE_OPENAI_STREAM_1=false` for polling from the start.
+After an ID has been saved, a stream with only heartbeats for 90 seconds switches to polling. Transient network or service failures back off to one check every two minutes, with automatic recovery extended through the first 25 hours of a job. This **does not** extend the model's deadline. Permanent errors, missing responses and unconfirmed stops can require your attention sooner. Keep Docker running so the service can collect results before remote files expire.
+
+**Check response** retrieves an existing job. **Edit and retry** puts the message back in the composer for you to review. Only sending creates a new generation. There are no automatic paid continuations. If the browser loses the send acknowledgement, check **Recent chats** before starting another message. An explicit resend is a new request. If a provider cuts off a reply, the partial answer and reason are retained. If streaming is unreliable on your Azure deployment, set `AZURE_OPENAI_STREAM_1=false` for polling from the start.
 
 ## Files
 
-- Drop files in a chat, paste a screenshot, or click **+**. Uploads are staged locally and sent to Foundry with the message. Each file shows upload progress and can be removed before sending. **Files** in the sidebar searches saved files. **Chat files** in the header controls which originals and outputs go into future turns. These changes cannot remove information already quoted in the transcript.
-- Project instructions and active project files apply to all chats in the project. Changing the model or moving a chat can send its selected files and visible history to a different configured resource.
-- The app sends supported images and documents as Responses inputs and includes small text files inline. Spreadsheets and archives use Code Interpreter. Unsupported extensions and groups over 50 files are packed into ZIPs for Python. The server never extracts uploaded archives. The default local limit is 512 MiB per file, up to 300 newly attached files per message. Direct document/image input uses a combined budget under 50 MiB. Provider and proxy limits may be smaller. Use smaller batches when a combined archive or request is too large.
-- Code Interpreter is offered by default on known profiles and can incur session charges. Disable it in response settings for text and direct document work. Search is opt-in and can send queries to Bing. Follow your organization’s data-handling rules.
-- Source files are uploaded with Azure's `assistants` purpose. The app reuses upstream IDs when possible and rechecks older ones. Each turn rebuilds visible history and the current file selection, so it does not rely on a live Python session. Variables, unlinked intermediate files and hidden reasoning are not carried over. Start a new chat or reduce included files if you reach the context limit.
-- Output citations and sandbox links are saved as local downloads in `data/files-v2/`. Multiple outputs can be downloaded together. The app checks scoped citations, container listings and delayed annotations. It retries interrupted transfers independently. A retry never asks the model to regenerate a file. A missing or expired provider file cannot always be recovered. Keep Docker running while downloads are pending.
+### Add, find and include files
+
+- Drop files in a chat, paste a screenshot or click **+**. Uploads are staged locally with progress and can be removed before sending. A predictable file/profile conflict is reported before accepting the draft or sending to Foundry. Fix **Response settings**, change deployment or remove the file. Check one-turn choices before sending, especially after switching models.
+- A new file chat starts with the first filename in its title. **Ctrl + K** (⌘ K on Mac) also finds chats by upload, result, project name or shared project file, even after you rename the chat. **Files** in the sidebar searches saved files.
+- **Chat files** in the header controls which originals and outputs go into future turns. Switching a file off does not remove quotes from the transcript. Active project files and instructions apply to the whole project. Changing models or moving a chat can send selected files and visible history to another configured resource.
+
+### How files reach Foundry
+
+- Images and documents can go directly into Responses; small text files can be included inline. With Code Interpreter **off**, a CSV or TSV up to 32 KiB can also go as text (UTF-8 or BOM-marked UTF-16; shared 384 KiB inline budget). This is for quick questions, not spreadsheet execution. Larger tables, workbooks and archives need Code Interpreter.
+- Unsupported extensions and groups over 50 files are packed into ZIPs for Python. The server does not extract uploaded archives. The default local limit is 512 MiB per file, up to 300 newly attached files per message. Direct document/image input uses a combined budget under 50 MiB. Provider and proxy limits may be smaller. Split overly large requests into batches.
+- Code Interpreter is offered by default on known profiles. Azure may charge for sessions. Disable it in **Response settings** for text and direct document work. Search is opt-in and can send queries to Bing. Follow your organization’s data-handling rules.
+- Files API uploads use Azure's `assistants` purpose. The app reuses upstream IDs per resource, including for renamed files and unchanged batches, and rechecks older IDs. When files carry over, the request distinguishes new attachments, project files, earlier uploads and saved results.
+- Each turn rebuilds visible history and the selected files. It doesn't require a live Python session. Variables, unlinked intermediate files and hidden reasoning do not carry over. Start a new chat or reduce included files if you reach the context limit.
+
+### Results and follow-ups
+
+- The app saves files from output citations and sandbox links locally in `data/files-v2/`. **Download all** creates a local ZIP. When two directories contain `report.csv`, the downloads can be called `before - report.csv` and `after - report.csv`. If the service cannot identify a unique file, the app won't guess.
+- Wait for **Saving…** to finish before asking about results. When a result replaces an older result of the same name, the older download stays on disk but drops out of the next request even if the replacement fails. You can explicitly include it again in **Chat files**.
+- The app checks scoped citations, container listings and delayed annotations. Keep Docker running while downloads are pending. **Retry download** never asks the model to regenerate a file. A missing or expired remote file cannot always be recovered.
+- Local size and recorded SHA-256 are checked before serving, archiving or reusing files. Verification can be reused while the filesystem stamp is unchanged. Some older imports only have a size. If a copy is damaged, restore your backup with the app stopped or exclude the file and attach a fresh copy.
 
 ## Privacy and operations
 

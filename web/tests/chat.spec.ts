@@ -117,3 +117,57 @@ test('streamed text, math, highlighted code and no automatic remote images', asy
   await expect(page.getByTitle('Stop response')).toHaveCount(0)
   expect(external).toHaveLength(0)
 })
+
+test('same-named sandbox links still point to distinct local bytes after expiry', async ({ page }) => {
+  await page.getByLabel('Message', { exact: true }).fill('Compare the two reports')
+  await page.getByTitle('Send message').click()
+  await expect(page.getByText('Download all (.zip)')).toBeVisible()
+  await page.reload()
+  for (const [label, expected] of [
+    ['Before', 'value\n12\n'],
+    ['After', 'value\n375\n'],
+  ]) {
+    const transfer = page.waitForEvent('download')
+    await page.getByRole('link', { name: label, exact: true }).click()
+    expect(await readFile(await (await transfer).path(), 'utf8')).toBe(expected)
+  }
+  const transfer = page.waitForEvent('download')
+  await page.getByText('Download all (.zip)').click()
+  const archive = await readFile(await (await transfer).path())
+  expect(archive.includes('before - report.csv')).toBe(true)
+  expect(archive.includes('after - report.csv')).toBe(true)
+})
+
+test('correct an attachment setting without losing the draft or one-turn mode', async ({ page }) => {
+  const code = async () => {
+    await page.getByTitle('Response settings').click()
+    await page.getByRole('switch', { name: 'Code Interpreter' }).click()
+    await page.getByRole('button', { name: 'Done' }).click()
+  }
+  await code()
+  await page.getByTitle('Reasoning effort').click()
+  await page.getByRole('button', { name: /Persistent/ }).click()
+  await page.getByLabel('Choose files').setInputFiles({
+    name: 'overnight.xlsx',
+    mimeType: 'application/octet-stream',
+    buffer: Buffer.from('fake worksheet'),
+  })
+  const composer = page.getByLabel('Message', { exact: true })
+  await composer.fill('wait for review')
+  await page.getByTitle('Send message').click()
+  await expect(page.getByRole('alert')).toContainText('overnight.xlsx')
+  await expect(composer).toHaveValue('wait for review')
+  await expect(page.locator('.pending')).toContainText('overnight.xlsx')
+  await expect(page.getByText('Persistent for this message')).toBeVisible()
+  await page.getByTitle('Dismiss').click()
+  await code()
+  await page.getByTitle('Send message').click()
+  await expect(page.getByTitle('Reasoning effort')).toHaveText('Medium')
+  await expect(page.locator('.tag')).toHaveText('Persistent')
+  await page.getByTitle('Stop response').click()
+  await expect(page.getByText('Stopped', { exact: true })).toBeVisible()
+  await page.keyboard.press('Control+k')
+  await page.getByPlaceholder('Search titles and messages').fill('OVERNIGHT.XLSX')
+  await expect(page.locator('.result')).toHaveCount(1)
+  await expect(page.locator('.result')).toContainText('overnight.xlsx')
+})

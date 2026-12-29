@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import time
 from contextlib import asynccontextmanager
@@ -17,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.background import BackgroundTask
 
-from . import attachments
+from . import __version__, attachments, inputs
 from .config import ROOT, Options, load
 from .runner import Runner
 from .store import ACTIVE, Store, pack, public_file, public_turn, uid
@@ -69,7 +70,8 @@ def create_app(settings=None, transport=None):
     @asynccontextmanager
     async def lifespan(app):
         nonlocal db, runner, config
-        load_dotenv(ROOT / ".env")
+        if settings is None:
+            load_dotenv(ROOT / ".env")
         config = settings or load()
         db = Store(config.data)
         for name, dep in config.deployments.items():
@@ -91,7 +93,13 @@ def create_app(settings=None, transport=None):
             db.db.close()
 
     db = runner = config = None
-    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(
+        version=__version__,
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
 
     def row(table, id):
         r = db.row(table, id)
@@ -125,7 +133,11 @@ def create_app(settings=None, transport=None):
 
     @app.get("/api/health")
     async def health():
-        return {"ok": True, "configured": bool(config.deployments)}
+        return {
+            "ok": True,
+            "configured": bool(config.deployments),
+            "version": __version__,
+        }
 
     @app.get("/api/home")
     async def home():
@@ -177,7 +189,7 @@ def create_app(settings=None, transport=None):
             public_file(f)
             for f in db.all(
                 """SELECT * FROM files
-          WHERE (chat IS NOT NULL OR project IS NOT NULL) AND instr(lower(name),lower(?))
+          WHERE (chat IS NOT NULL OR project IS NOT NULL) AND instr(fold(name),fold(?))
           ORDER BY created DESC LIMIT 300""",
                 q.strip(),
             )
@@ -319,11 +331,10 @@ def create_app(settings=None, transport=None):
         f = row("files", id)
         require(f["status"] == "ready", "This file isn’t available yet.", 409)
         path = db.path(f)
-        require(
-            path.is_file() and path.stat().st_size == f["size"],
-            "Local file missing or damaged.",
-            410,
-        )
+        try:
+            await asyncio.to_thread(attachments.checked, path, f)
+        except ValueError as exc:
+            raise HTTPException(410, str(exc)) from exc
         mime = {
             ".jpg": "image/jpeg",
             ".jpeg": "image/jpeg",
@@ -375,7 +386,8 @@ def create_app(settings=None, transport=None):
     @app.get("/api/turns/{id}/archive")
     async def zip_files(id: str):
         files = db.all(
-            "SELECT * FROM files WHERE turn=? AND kind='output' ORDER BY created", id
+            "SELECT * FROM files WHERE turn=? AND kind='output' ORDER BY created,rowid",
+            id,
         )
         require(
             files and all(f["status"] == "ready" for f in files),
@@ -385,19 +397,23 @@ def create_app(settings=None, transport=None):
 
         def create():
             used = set()
-            with NamedTemporaryFile(dir=db.data, suffix=".part", delete=False) as tmp:
+            with NamedTemporaryFile(dir=db.blobs, suffix=".part", delete=False) as tmp:
                 try:
                     with ZipFile(tmp, "w") as z:
                         for f in files:
                             z.write(
-                                db.path(f), attachments.unique_name(f["name"], used)
+                                attachments.checked(db.path(f), f),
+                                attachments.unique_name(f["name"], used),
                             )
                     return Path(tmp.name)
                 except Exception:
                     Path(tmp.name).unlink(missing_ok=True)
                     raise
 
-        path = await asyncio.to_thread(create)
+        try:
+            path = await asyncio.to_thread(create)
+        except ValueError as exc:
+            raise HTTPException(410, str(exc)) from exc
         return FileResponse(
             path,
             filename="downloads.zip",
@@ -407,10 +423,24 @@ def create_app(settings=None, transport=None):
 
     @app.post("/api/turns")
     async def send(data: Send):
-        # A client-generated key makes a lost local HTTP acknowledgement safe to replay.
-        existing = db.row("turns", data.id)
-        if existing:
-            return {"chat": existing["chat"], "id": data.id}
+        # A lost acknowledgement is safe to replay. Never acknowledge a
+        # different draft just because it reused the same client key.
+        def receipt():
+            existing = db.row("turns", data.id)
+            if existing:
+                require(
+                    (not data.chat or existing["chat"] == data.chat)
+                    and existing["prompt"] == data.prompt
+                    and existing["model"] == data.model
+                    and json.loads(existing["inputs"]) == data.files
+                    and json.loads(existing["options"]) == data.options.model_dump(),
+                    "This send ID already belongs to a different message. Refresh this chat.",
+                    409,
+                )
+                return {"chat": existing["chat"], "id": data.id}
+
+        if previous := receipt():
+            return previous
         require(data.prompt or data.files, "Write a message or attach a file.")
         require(data.model in config.deployments, "Choose a configured deployment.")
         dep = config.deployments[data.model]
@@ -419,37 +449,79 @@ def create_app(settings=None, transport=None):
         except ValueError as e:
             raise HTTPException(422, str(e)) from e
         chat = data.chat or uid()
-        if data.chat:
-            c = row("chats", chat)
-            require(not db.busy(chat=chat), "A reply is already running here.", 409)
+
+        def selection():
+            revision = None
+            if data.chat:
+                c = row("chats", chat)
+                require(not db.busy(chat=chat), "A reply is already running here.", 409)
+                require(
+                    c["project"] == data.project,
+                    "Project changed. Refresh this chat.",
+                    409,
+                )
+                revision = c["updated"]
+            project = row("projects", data.project) if data.project else None
+            files = {
+                f["id"]: f
+                for f in db.all(
+                    """SELECT * FROM files WHERE (chat=? OR project=?)
+                       AND active=1 AND status='ready' ORDER BY created,rowid""",
+                    chat,
+                    data.project,
+                )
+            }
+            for fid in data.files:
+                f = files.get(fid) or db.row("files", fid)
+                require(
+                    f,
+                    "An attachment is missing or expired. Remove it and attach it again.",
+                    404,
+                )
+                require(
+                    not f["project"]
+                    and f["chat"] in (None, chat)
+                    and f["status"] == "ready",
+                    f"“{f['name']}” is unavailable in this chat.",
+                )
+                files[fid] = f
+            return revision, project, files
+
+        snapshot = selection()
+        _, project, files = snapshot
+        if files:
+            # Reject predictable failures *before* clearing the browser draft,
+            # binding any uploads or starting the paid job. No SQL in the worker.
+            try:
+                await asyncio.to_thread(
+                    inputs.plan,
+                    db,
+                    list(files.values()),
+                    data.options,
+                    dep.model,
+                    preview=True,
+                )
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            if previous := receipt():
+                return previous
             require(
-                c["project"] == data.project, "Project changed. Refresh this chat.", 409
+                config.deployments.get(data.model) is dep and selection() == snapshot,
+                "The model or chat files changed. Refresh and check them before sending.",
+                409,
             )
-        project = row("projects", data.project) if data.project else None
-        for id in data.files:
-            f = row("files", id)
-            require(
-                not f["project"]
-                and f["chat"] in (None, chat)
-                and f["status"] == "ready",
-                "File unavailable in this chat.",
-            )
-        context = [
-            f["id"]
-            for f in db.all(
-                "SELECT id FROM files WHERE (chat=? OR project=?) AND active=1 AND status='ready' ORDER BY created",
-                chat,
-                data.project,
-            )
-        ]
-        context = list(dict.fromkeys([*context, *data.files]))
         now = time.time()
         with db.db:
             if not data.chat:
-                title = (
-                    re.sub(r"\s+", " ", data.prompt)[:80]
-                    or row("files", data.files[0])["name"][:80]
-                )
+                title = re.sub(r"\s+", " ", data.prompt)
+                if data.files:
+                    first = files[data.files[0]]["name"]
+                    if len(first) > 42 and title:
+                        first = first[:28] + "…" + first[-12:]
+                    if len(data.files) > 1:
+                        first += f" +{len(data.files) - 1}"
+                    title = f"{first} · {title}" if title else first
+                title = title[:80]
                 db.insert(
                     "chats",
                     id=chat,
@@ -471,7 +543,7 @@ def create_app(settings=None, transport=None):
                 resource=dep.url,
                 options=data.options.model_dump_json(),
                 inputs=pack(data.files),
-                context=pack(context),
+                context=pack(list(files)),
                 instructions=project["instructions"] if project else "",
                 state="preparing",
                 stage="Preparing",
@@ -511,6 +583,7 @@ def create_app(settings=None, transport=None):
 
         async def stream():
             previous = None
+            previous_answer = ""
             last = 0
             while True:
                 t = db.row("turns", id)
@@ -519,13 +592,23 @@ def create_app(settings=None, transport=None):
                 if t != previous:
                     # Every new SSE connection gets a full snapshot. On that
                     # connection append only new tokens, replacing on correction.
-                    data = public_turn(t)
+                    outputs = (
+                        db.all(
+                            "SELECT name,source FROM files WHERE turn=? AND kind='output'",
+                            id,
+                        )
+                        if "/mnt/data/" in t["answer"]
+                        else ()
+                    )
+                    data = public_turn(t, outputs)
+                    answer = data["answer"]
                     if (
                         previous
-                        and t["answer"].startswith(previous["answer"])
+                        and answer.startswith(previous_answer)
                         and t["state"] in ACTIVE
                     ):
-                        data["append"] = data.pop("answer")[len(previous["answer"]) :]
+                        data["append"] = data.pop("answer")[len(previous_answer) :]
+                    previous_answer = answer
                     yield "data: " + pack(data) + "\n\n"
                     previous = t
                     last = time.monotonic()

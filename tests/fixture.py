@@ -15,6 +15,7 @@ from app.config import load
 from app.main import create_app
 
 requests = {}
+reports = {}
 answer = """I checked the worksheet and grouped the totals by month. **March had the highest volume**, up 18% from February.
 
 | Month | Requests | Change |
@@ -70,6 +71,17 @@ def fake(req):
     path = req.url.path.split("/v1/")[1]
     if path == "files":
         return httpx.Response(200, json={"id": "file-test"})
+    if path.startswith("containers/reports-"):
+        container = reports[path.split("/")[1]]
+        if path.endswith("/content"):
+            # Each remote file expires after its first successful read.
+            data = container.pop(path.split("/")[-2], None)
+            return httpx.Response(200, content=data) if data else httpx.Response(410)
+        listing = [
+            {"id": folder, "path": f"/mnt/data/{folder}/report.csv", "bytes": len(data)}
+            for folder, data in container.items()
+        ]
+        return httpx.Response(200, json={"data": listing})
     if path == "containers/box/files/file-out/content":
         return httpx.Response(200, content=b"month,requests\nMarch,10620\n")
     if path == "responses":
@@ -77,6 +89,29 @@ def fake(req):
         prompt = data["input"][-1]["content"][-1]["text"]
         rid = f"resp_{len(requests)}"
         requests[rid] = (prompt, time.time())
+        if prompt == "Compare the two reports":
+            cid = "reports-" + rid
+            reports[cid] = {"before": b"value\n12\n", "after": b"value\n375\n"}
+            return httpx.Response(
+                200,
+                json={
+                    "id": rid,
+                    "status": "completed",
+                    "output": [
+                        {"type": "code_interpreter_call", "container_id": cid},
+                        {
+                            "type": "message",
+                            "content": [
+                                {
+                                    "type": "output_text",
+                                    "text": "[Before](sandbox:/mnt/data/before/report.csv) "
+                                    "[After](sandbox:/mnt/data/after/report.csv)",
+                                }
+                            ],
+                        },
+                    ],
+                },
+            )
         if prompt == "Show math and code":
             return httpx.Response(
                 200, stream=Tokens(rid), headers={"content-type": "text/event-stream"}
