@@ -1,19 +1,15 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-
-py -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
-if not errorlevel 1 (
-    py -3 scripts\local_launcher.py %*
-    exit /b
+if not exist ".env" (
+    copy ".env.example" ".env" >nul
+    echo Fill in the Azure URL, API key and deployment name in .env. Then run this script again.
+    pause
+    exit /b 1
 )
-
-python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
-if not errorlevel 1 (
-    python scripts\local_launcher.py %*
-    exit /b
+docker compose up -d --build --wait
+if errorlevel 1 (
+    pause
+    exit /b 1
 )
-
-echo Python 3.10 or newer was not found.
-echo Install Python, then run run-local.cmd again.
-exit /b 1
+for /f "tokens=*" %%i in ('docker compose port app 8000') do start "" "http://%%i"

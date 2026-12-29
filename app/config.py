@@ -1,282 +1,212 @@
+"""Parse secrets on the server. Only Model instances are sent to the browser."""
+
 from __future__ import annotations
 
+import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from urllib.parse import urlsplit
 
-import yaml
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
-
-_DEPLOYMENT_PATTERN = re.compile(r"^AZURE_OPENAI_DEPLOYMENT_(\d+)$")
-_TRUE_VALUES = {"1", "true", "yes", "on"}
-_FALSE_VALUES = {"0", "false", "no", "off"}
+ROOT = Path(__file__).resolve().parents[1]
+CATALOG = json.loads((ROOT / "config/models.json").read_text())
 
 
-@dataclass(frozen=True)
-class ModelConfig:
+class Options(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    effort: str = "auto"
+    verbosity: str = "auto"
+    persistent: bool = False
+    pro: bool = False
+    code: bool = False
+    search: bool = False
+    limit: int | None = Field(None, ge=16, le=128000)
+
+
+class Model(BaseModel):
     id: str
     label: str
-    deployment: str
-    reasoning_efforts: list[str]
-    default_reasoning_effort: str
-    verbosity_options: list[str]
-    default_verbosity: str
-    supports_code_interpreter: bool
-    default_code_interpreter: bool
-    supports_web_search: bool
-    default_web_search: bool
-    default_research_depth: str
-    default_max_output_tokens: int
+    family: str
+    profiles: list[str] = []
+    efforts: list[str]
+    verbosity: list[str] = ["low", "medium", "high"]
+    limit: int | None = 128000
+    code: bool = True
+    search: bool = True
+    persistent: bool = False
+    pro: bool = False
+    defaults: Options = Options()
 
-
-@dataclass(frozen=True)
-class EndpointConfig:
-    id: str
-    name: str
-    base_url: str
-    api_key_env: str
-    models: dict[str, ModelConfig]
-
-    @property
-    def api_key(self) -> str:
-        value = os.getenv(self.api_key_env, "").strip()
-        if not value:
-            raise RuntimeError(
-                f"API key environment variable {self.api_key_env} is not configured. "
-                "Set it in .env and restart the app."
-            )
-        return value
-
-
-@dataclass(frozen=True)
-class AppConfig:
-    title: str
-    default_endpoint: str
-    default_model: str
-    default_instructions: str
-    endpoints: dict[str, EndpointConfig]
-
-    @property
-    def models(self) -> dict[str, ModelConfig]:
-        return self.endpoints[self.default_endpoint].models
-
-
-def _parse_bool(value: str | None, default: bool, *, name: str) -> bool:
-    if value is None or not value.strip():
-        return default
-    normalized = value.strip().lower()
-    if normalized in _TRUE_VALUES:
-        return True
-    if normalized in _FALSE_VALUES:
-        return False
-    raise ValueError(f"{name} must be true or false")
-
-
-def _parse_csv(value: str | None, default: list[str]) -> list[str]:
-    if value is None or not value.strip():
-        return list(default)
-    result: list[str] = []
-    seen: set[str] = set()
-    for item in value.split(","):
-        normalized = item.strip()
-        if normalized and normalized not in seen:
-            seen.add(normalized)
-            result.append(normalized)
-    return result or list(default)
-
-
-def _parse_positive_int(value: str | None, default: int, *, name: str) -> int:
-    if value is None or not value.strip():
-        return default
-    try:
-        parsed = int(value)
-    except ValueError as exc:
-        raise ValueError(f"{name} must be an integer") from exc
-    if parsed <= 0:
-        raise ValueError(f"{name} must be greater than zero")
-    return parsed
-
-
-def _discover_deployments(environment: Mapping[str, str]) -> list[tuple[int, str]]:
-    discovered: list[tuple[int, str]] = []
-    for name, raw_value in environment.items():
-        match = _DEPLOYMENT_PATTERN.fullmatch(name)
-        if not match:
-            continue
-        deployment = str(raw_value).strip()
-        if deployment:
-            discovered.append((int(match.group(1)), deployment))
-
-    discovered.sort(key=lambda item: item[0])
-
-    # A single deployment may use the unnumbered environment variable.
-    if not discovered:
-        legacy = str(environment.get("AZURE_OPENAI_DEPLOYMENT", "")).strip()
-        if legacy:
-            discovered.append((1, legacy))
-
-    return discovered
-
-
-def _required_connection_values(environment: Mapping[str, str]) -> tuple[str, str]:
-    base_url = str(environment.get("AZURE_OPENAI_BASE_URL", "")).strip()
-    api_key = str(environment.get("AZURE_OPENAI_API_KEY", "")).strip()
-
-    missing: list[str] = []
-    if not base_url:
-        missing.append("AZURE_OPENAI_BASE_URL")
-    if not api_key:
-        missing.append("AZURE_OPENAI_API_KEY")
-    if not _discover_deployments(environment):
-        missing.append("AZURE_OPENAI_DEPLOYMENT_1")
-
-    if missing:
-        raise RuntimeError(
-            "Missing required environment variables: "
-            + ", ".join(missing)
-            + ". Copy .env.example to .env and fill in the required Azure "
-            "values before starting the app."
-        )
-
-    if not base_url.startswith("https://"):
-        raise ValueError("AZURE_OPENAI_BASE_URL must use https://")
-    if not base_url.rstrip("/").endswith("/openai/v1"):
-        raise ValueError("AZURE_OPENAI_BASE_URL must end with /openai/v1/")
-
-    return base_url.rstrip("/") + "/", api_key
-
-
-def _model_from_environment(
-    *,
-    index: int,
-    deployment: str,
-    defaults: Mapping[str, Any],
-    environment: Mapping[str, str],
-) -> ModelConfig:
-    suffix = str(index)
-    label = str(
-        environment.get(f"AZURE_OPENAI_LABEL_{suffix}", "")
-    ).strip() or deployment
-
-    reasoning_efforts = _parse_csv(
-        environment.get(f"AZURE_OPENAI_REASONING_EFFORTS_{suffix}"),
-        [str(item) for item in defaults.get("reasoning_efforts", ["auto"])],
-    )
-    default_reasoning_effort = str(
-        environment.get(
-            f"AZURE_OPENAI_DEFAULT_REASONING_EFFORT_{suffix}",
-            defaults.get("default_reasoning_effort", "auto"),
-        )
-    ).strip()
-    if default_reasoning_effort not in reasoning_efforts:
-        raise ValueError(
-            f"AZURE_OPENAI_DEFAULT_REASONING_EFFORT_{suffix} must be one of "
-            + ", ".join(reasoning_efforts)
-        )
-
-    verbosity_options = _parse_csv(
-        environment.get(f"AZURE_OPENAI_VERBOSITY_OPTIONS_{suffix}"),
-        [str(item) for item in defaults.get("verbosity_options", ["medium"])],
-    )
-    default_verbosity = str(
-        environment.get(
-            f"AZURE_OPENAI_DEFAULT_VERBOSITY_{suffix}",
-            defaults.get("default_verbosity", "medium"),
-        )
-    ).strip()
-    if default_verbosity not in verbosity_options:
-        raise ValueError(
-            f"AZURE_OPENAI_DEFAULT_VERBOSITY_{suffix} must be one of "
-            + ", ".join(verbosity_options)
-        )
-
-    supports_code_interpreter = _parse_bool(
-        environment.get(f"AZURE_OPENAI_CODE_INTERPRETER_{suffix}"),
-        bool(defaults.get("supports_code_interpreter", True)),
-        name=f"AZURE_OPENAI_CODE_INTERPRETER_{suffix}",
-    )
-    supports_web_search = _parse_bool(
-        environment.get(f"AZURE_OPENAI_WEB_SEARCH_{suffix}"),
-        bool(defaults.get("supports_web_search", True)),
-        name=f"AZURE_OPENAI_WEB_SEARCH_{suffix}",
-    )
-
-    return ModelConfig(
-        # The deployment name is the stable identifier. Numbered environment
-        # suffixes control display order only, so reordering them does not break
-        # saved conversations or projects.
-        id=deployment,
-        label=label,
-        deployment=deployment,
-        reasoning_efforts=reasoning_efforts,
-        default_reasoning_effort=default_reasoning_effort,
-        verbosity_options=verbosity_options,
-        default_verbosity=default_verbosity,
-        supports_code_interpreter=supports_code_interpreter,
-        default_code_interpreter=(
-            supports_code_interpreter
-            and bool(defaults.get("default_code_interpreter", True))
-        ),
-        supports_web_search=supports_web_search,
-        default_web_search=(
-            supports_web_search and bool(defaults.get("default_web_search", False))
-        ),
-        default_research_depth="thorough",
-        default_max_output_tokens=_parse_positive_int(
-            environment.get(f"AZURE_OPENAI_MAX_OUTPUT_TOKENS_{suffix}"),
-            int(defaults.get("default_max_output_tokens", 16384)),
-            name=f"AZURE_OPENAI_MAX_OUTPUT_TOKENS_{suffix}",
-        ),
-    )
-
-
-def load_config(
-    path: str | Path,
-    environment: Mapping[str, str] | None = None,
-) -> AppConfig:
-    config_path = Path(path)
-    raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError("Configuration root must be a YAML mapping")
-
-    env = os.environ if environment is None else environment
-    base_url, _ = _required_connection_values(env)
-    deployments = _discover_deployments(env)
-
-    app_raw = raw.get("app", {})
-    connection_raw = raw.get("connection", {})
-    defaults = raw.get("model_defaults", {})
-
-    model_map: dict[str, ModelConfig] = {}
-    for index, deployment in deployments:
-        if deployment in model_map:
+    def validate_options(self, o: Options):
+        if o.persistent and (not self.persistent or o.pro or o.effort != "auto"):
             raise ValueError(
-                f"Duplicate Azure deployment name in .env: {deployment}"
+                "Persistent reasoning needs GPT-6.3 Astra without a fixed effort or Pro."
             )
-        model = _model_from_environment(
-            index=index,
-            deployment=deployment,
-            defaults=defaults,
-            environment=env,
+        if o.pro and (not self.pro or o.effort == "none"):
+            raise ValueError("This reasoning setting cannot use Pro.")
+        if o.effort != "auto" and o.effort not in self.efforts:
+            raise ValueError("Unsupported reasoning effort. Check the model settings.")
+        if o.verbosity != "auto" and o.verbosity not in self.verbosity:
+            raise ValueError("Unsupported verbosity. Check the model settings.")
+        if (o.search and not self.search) or (o.code and not self.code):
+            raise ValueError("A selected tool is unavailable for this deployment.")
+        if o.limit is not None and o.limit > (self.limit or 0):
+            raise ValueError("Output limit exceeds this model’s maximum.")
+
+
+@dataclass(frozen=True)
+class Deployment:
+    model: Model
+    url: str
+    key: SecretStr = field(repr=False)
+    stream: bool = True
+    choices: dict[str, Model] = field(default_factory=dict, repr=False)
+
+    @property
+    def preference_key(self):
+        return "profile:" + self.url + self.model.id
+
+
+@dataclass
+class Settings:
+    data: Path
+    deployments: dict[str, Deployment]
+    max_upload: int
+    issues: list[str]
+
+
+def detect_family(name: str):
+    name = re.sub(r"-20\d\d-\d\d-\d\d$", "", name.lower())
+    if name == "gpt-5.6":
+        return "gpt-5.6-sol"
+    if name == "gpt-6.3":
+        return "gpt-6.3-astra"
+    return name if name in CATALOG["models"] else "basic"
+
+
+def load(env=None):
+    env = os.environ if env is None else env
+    config = Settings(
+        Path(env.get("APP_DATA_DIR", ROOT / "data")).resolve(),
+        {},
+        min(512, max(1, int(env.get("APP_MAX_UPLOAD_MB", "512")))) * 1024**2,
+        [],
+    )
+    numbers = sorted(
+        int(m[1])
+        for k in env
+        if (m := re.fullmatch(r"AZURE_OPENAI_DEPLOYMENT_(\d+)", k)) and env[k].strip()
+    )
+    if not numbers and env.get("AZURE_OPENAI_DEPLOYMENT"):
+        numbers = [1]
+    if not numbers:
+        config.issues.append("Set AZURE_OPENAI_DEPLOYMENT_1 in .env.")
+    for index in numbers:
+
+        def get(k, default="", index=index):
+            return env.get(f"AZURE_OPENAI_{k}_{index}", "").strip() or default
+
+        def flag(k, default, index=index):
+            v = get(k, str(default)).lower()
+            if v not in {"on", "off", "true", "false", "yes", "no", "1", "0"}:
+                raise ValueError(f"AZURE_OPENAI_{k}_{index} must be true or false.")
+            return v in {"on", "true", "yes", "1"}
+
+        name = get("DEPLOYMENT", env.get("AZURE_OPENAI_DEPLOYMENT", "")).strip()
+        key = get("API_KEY", env.get("AZURE_OPENAI_API_KEY", "")).strip()
+        url = get("BASE_URL", env.get("AZURE_OPENAI_BASE_URL", "")).strip().rstrip("/")
+        u = urlsplit(url)
+        if not key or not url or "YOUR-RESOURCE" in url:
+            config.issues.append(
+                f"Deployment {index} needs a resource URL and API key in .env."
+            )
+            continue
+        if (
+            u.scheme != "https"
+            or not u.hostname
+            or u.username
+            or u.password
+            or u.query
+            or u.fragment
+            or u.path not in ("", "/openai/v1")
+        ):
+            config.issues.append(
+                f"Deployment {index} needs an HTTPS resource URL ending in /openai/v1/."
+            )
+            continue
+        if not u.path:
+            url += "/openai/v1"
+        family = detect_family(get("MODEL", name))
+        if get("MODEL") and family == "basic" and get("MODEL") != "basic":
+            config.issues.append(
+                f"Unknown model profile for deployment {index}. Check AZURE_OPENAI_MODEL_{index}."
+            )
+            continue
+        if name in config.deployments:
+            raise ValueError(
+                "Duplicate deployment name. Use distinct names for each deployment."
+            )
+        # A custom alias can be mapped from the UI. An explicit environment
+        # binding always wins and disables changes from the browser.
+        profiles = (
+            ["basic", *CATALOG["models"]]
+            if family == "basic" and not get("MODEL")
+            else []
         )
-        model_map[model.id] = model
 
-    endpoint_id = str(connection_raw.get("id", "azure-openai"))
-    endpoint = EndpointConfig(
-        id=endpoint_id,
-        name=str(connection_raw.get("name", "Azure OpenAI")),
-        base_url=base_url,
-        api_key_env=str(connection_raw.get("api_key_env", "AZURE_OPENAI_API_KEY")),
-        models=model_map,
-    )
+        def build(family, name=name, profiles=profiles, get=get, flag=flag):
+            display = (
+                family.replace("gpt-", "GPT-")
+                .replace("-astra", " Astra")
+                .replace("-sol", " Sol")
+                .replace("-luna", " Luna")
+                .replace("-terra", " Terra")
+            )
+            model = Model(
+                id=name,
+                label=get(
+                    "LABEL",
+                    display
+                    if detect_family(name) == family and family != "basic"
+                    else name,
+                ),
+                family=family,
+                profiles=profiles,
+                **CATALOG["profiles"][CATALOG["models"].get(family, "basic")],
+            )
+            for prop, k in (
+                ("efforts", "REASONING_EFFORTS"),
+                ("verbosity", "VERBOSITY_OPTIONS"),
+            ):
+                if get(k):
+                    # Old .env files can list values a particular model cannot accept.
+                    choices = [s.strip() for s in get(k).split(",")]
+                    setattr(
+                        model, prop, [v for v in getattr(model, prop) if v in choices]
+                    )
+            model.code = flag("CODE_INTERPRETER", model.code)
+            model.search = flag("WEB_SEARCH", model.search)
+            model.persistent = model.persistent and flag("PERSISTENT", True)
+            model.pro = model.pro and flag("PRO", True)
+            effort = get("DEFAULT_REASONING_EFFORT", "medium")
+            detail = get("DEFAULT_VERBOSITY", "auto")
+            model.defaults = Options(
+                effort=effort if effort in model.efforts else "auto",
+                verbosity=detail if detail in model.verbosity else "auto",
+                limit=int(get("MAX_OUTPUT_TOKENS"))
+                if get("MAX_OUTPUT_TOKENS") and model.limit
+                else None,
+                code=model.code,
+            )
+            model.validate_options(model.defaults)
+            return model
 
-    default_model = next(iter(model_map))
-    return AppConfig(
-        title=str(app_raw.get("title", "Chat")),
-        default_endpoint=endpoint.id,
-        default_model=default_model,
-        default_instructions=str(app_raw.get("default_instructions", "")),
-        endpoints={endpoint.id: endpoint},
-    )
+        choices = {key: build(key) for key in profiles}
+        model = choices.get(family) or build(family)
+        config.deployments[name] = Deployment(
+            model, url + "/", SecretStr(key), flag("STREAM", True), choices
+        )
+    return config

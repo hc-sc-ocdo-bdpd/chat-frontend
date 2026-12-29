@@ -1,0 +1,39 @@
+{
+  "profiles": {
+    "astra63": {
+      "efforts": ["low","medium","high","xhigh","max"],
+      "persistent": true
+    },
+    "reasoning6": {
+      "efforts": ["low","medium","high","xhigh","max"],
+      "pro": true
+    },
+    "flex6": {
+      "efforts": ["none","low","medium","high","xhigh","max"],
+      "pro": true
+    },
+    "reasoning5": {
+      "efforts": ["none","low","medium","high","xhigh"]
+    },
+    "basic": {
+      "efforts": [], "verbosity": [], "limit": null, "code": false, "search": false
+    }
+  },
+  "models": {
+    "gpt-6.3-astra": "astra63",
+    "gpt-6.2-astra": "reasoning6",
+    "gpt-6.2-sol": "reasoning6",
+    "gpt-6.1-sol": "reasoning6",
+    "gpt-6.1-terra": "flex6",
+    "gpt-6-astra": "reasoning6",
+    "gpt-6-sol": "flex6",
+    "gpt-6-luna": "flex6",
+    "gpt-5.6-sol": "flex6",
+    "gpt-5.6-terra": "flex6",
+    "gpt-5.6-luna": "flex6",
+    "gpt-5.5": "reasoning5",
+    "gpt-5.4": "reasoning5",
+    "gpt-5.4-mini": "reasoning5",
+    "gpt-5.4-nano": "reasoning5"
+  }
+}
